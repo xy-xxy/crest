@@ -58,7 +58,7 @@ func main() {
 	}
 	// 双击启动时没有命令行参数，此处自动找配置；显式 -c 一律优先。
 	// 这里先不因错误退出：-s / -t 是从终端运行的，报到 stderr 即可；而正常
-	// 启动多半来自双击，窗口会随失败一同消失，得等日志就绪后报进 console.log。
+	// 启动多半来自双击，得等日志就绪后同时报进 console.log。
 	resolved, autoFound, confErr := resolveConfigPath(*confPath)
 
 	if *sigCmd != "" {
@@ -92,7 +92,11 @@ func main() {
 		return
 	}
 
-	if err := runServer(resolved, autoFound, confErr, nil); err != nil {
+	// Windows 双击启动：服务器转到不带窗口的后台子进程，就绪后本窗口关闭
+	if handled, code := runInBackground(); handled {
+		os.Exit(code)
+	}
+	if err := runServer(resolved, autoFound, confErr, backgroundChild()); err != nil {
 		os.Exit(1)
 	}
 }
@@ -100,6 +104,9 @@ func main() {
 type serviceLifecycle struct {
 	stop    <-chan struct{}
 	started func(error)
+	// background 表示双击启动后转入后台的子进程（见 runInBackground），
+	// 不是系统服务：不切换工作目录，ui.open 照常打开浏览器。
+	background bool
 }
 
 func runServer(resolved string, autoFound bool, confErr error, lifecycle *serviceLifecycle) (runErr error) {
@@ -128,7 +135,7 @@ func runServer(resolved string, autoFound bool, confErr error, lifecycle *servic
 	if autoFound {
 		fmt.Fprintf(console, "crest: using configuration file %s\n", resolved)
 	}
-	if lifecycle != nil {
+	if lifecycle != nil && !lifecycle.background {
 		if err := serviceWorkingDirectory(resolved); err != nil {
 			return err
 		}
@@ -171,13 +178,17 @@ func runServer(resolved string, autoFound bool, confErr error, lifecycle *servic
 	ru.watch(errc)
 
 	ui := cfg.UI
-	if lifecycle != nil && ui != nil {
+	if lifecycle != nil && !lifecycle.background && ui != nil {
 		copyUI := *ui
 		copyUI.Open = false
 		ui = &copyUI
 	}
 	stopCtl, err = startControl(ru, resolved, ui)
 	if err != nil {
+		// 后台进程没有窗口，管理通道是停止它的唯一正常途径
+		if lifecycle != nil && lifecycle.background {
+			return fmt.Errorf("control channel unavailable, refusing to run in the background: %w", err)
+		}
 		fmt.Fprintf(console, "crest: [warn] control channel unavailable (-s will not work): %v\n", err)
 	}
 
@@ -187,6 +198,9 @@ func runServer(resolved string, autoFound bool, confErr error, lifecycle *servic
 	var stop <-chan struct{}
 	if lifecycle != nil {
 		stop = lifecycle.stop
+		if lifecycle.background {
+			fmt.Fprintf(console, "crest: 已转入后台运行（PID %d）；停止用 crest -s stop 或管理页面的“停止服务”\n", os.Getpid())
+		}
 		if lifecycle.started != nil {
 			lifecycle.started(nil)
 			reported = true

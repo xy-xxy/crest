@@ -65,6 +65,13 @@ go run ./cmd/crest -t -c crest.yml
 go build -o dist/crest.exe ./cmd/crest
 ```
 
+On Windows, double-clicking `crest.exe` (or a shortcut to it) runs crest in the
+background: the window shows the startup output, then closes by itself about
+three seconds after crest is ready. If startup fails, the window stays open with
+the error until you press Enter. Running it from cmd or PowerShell keeps it in
+the foreground as before. Stop a background crest with `crest -s stop` or the
+admin console's 停止服务 button; its output keeps going to `log/console.log`.
+
 ## YAML config at a glance
 
 ```yaml
