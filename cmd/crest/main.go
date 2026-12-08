@@ -23,10 +23,11 @@ import (
 	"time"
 
 	"crest/internal/config"
+	"crest/internal/logging"
 	"crest/internal/server"
 )
 
-const version = "1.3.0"
+const version = "1.4.0"
 
 func main() {
 	if handled, err := dispatchServiceCommand(os.Args[1:], os.Stdout); handled {
@@ -73,22 +74,15 @@ func main() {
 		return
 	}
 
-	// -t validates the config without producing runtime logs or a log dir
+	// -t validates the config without producing runtime logs, cache dirs, or sockets
 	if *testOnly {
 		if confErr != nil {
 			fmt.Fprintf(os.Stderr, "crest: %v\n", confErr)
 			os.Exit(1)
 		}
-		cfg, err := loadConfig(resolved)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "crest: [emerg] %v\n", err)
+		if err := testConfigFile(resolved, os.Stdout, os.Stderr); err != nil {
 			os.Exit(1)
 		}
-		for _, w := range cfg.Warnings {
-			fmt.Fprintf(os.Stderr, "crest: [warn] %s\n", w)
-		}
-		fmt.Printf("crest: the configuration file %s syntax is ok\n", resolved)
-		fmt.Printf("crest: configuration file %s test is successful\n", resolved)
 		return
 	}
 
@@ -118,8 +112,8 @@ func runServer(resolved string, autoFound bool, confErr error, lifecycle *servic
 		}
 	}()
 
-	// runtime logs go to <exe_dir>/log: success.log / fail.log / console.log
-	opts, console, closeConsole := setupLogging()
+	// runtime logs go to <exe_dir>/log: success.log / error.log / console.log
+	opts, console, consoleFile, closeConsole := setupLogging()
 	defer closeConsole()
 	defer func() {
 		if runErr != nil {
@@ -147,6 +141,9 @@ func runServer(resolved string, autoFound bool, confErr error, lifecycle *servic
 	if err != nil {
 		return err
 	}
+	if consoleFile != nil {
+		consoleFile.SetOptions(server.ResolveLogRotate(cfg.LogRotate))
+	}
 	for _, w := range cfg.Warnings {
 		fmt.Fprintf(console, "crest: [warn] %s\n", w)
 	}
@@ -155,7 +152,7 @@ func runServer(resolved string, autoFound bool, confErr error, lifecycle *servic
 	if err != nil {
 		return err
 	}
-	ru := &runner{confPath: resolved, inst: inst, opts: opts, console: console, ui: cfg.UI, errs: make(chan error, 8), quit: make(chan struct{})}
+	ru := &runner{confPath: resolved, inst: inst, opts: opts, console: console, consoleFile: consoleFile, ui: cfg.UI, errs: make(chan error, 8), quit: make(chan struct{})}
 	var stopCtl func()
 	defer func() {
 		ru.requestStop()
@@ -221,38 +218,63 @@ func runServer(resolved string, autoFound bool, confErr error, lifecycle *servic
 	return nil
 }
 
+// lockedMultiWriter serializes writes across stderr and console.log so
+// concurrent messages from runner and ErrorLog never interleave or race.
+type lockedMultiWriter struct {
+	mu sync.Mutex
+	ws []io.Writer
+}
+
+func (w *lockedMultiWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for _, dst := range w.ws {
+		_, _ = dst.Write(p)
+	}
+	return len(p), nil
+}
+
 // setupLogging prepares the <exe_dir>/log directory and returns server
-// Options plus a console writer that tees stderr into log/console.log.
-func setupLogging() (server.Options, io.Writer, func()) {
+// Options plus a console writer that tees stderr into a rotatable log/console.log.
+func setupLogging() (server.Options, io.Writer, *logging.RotatingFile, func()) {
 	logDir := "log"
 	if exe, err := os.Executable(); err == nil {
 		logDir = filepath.Join(filepath.Dir(exe), "log")
 	}
+	return setupLoggingIn(logDir)
+}
+
+func setupLoggingIn(logDir string) (server.Options, io.Writer, *logging.RotatingFile, func()) {
 	if err := os.MkdirAll(logDir, 0755); err != nil {
 		fmt.Fprintf(os.Stderr, "crest: [warn] cannot create log dir %s: %v\n", logDir, err)
-		return server.Options{}, os.Stderr, func() {}
+		return server.Options{}, os.Stderr, nil, func() {}
 	}
-	f, err := os.OpenFile(filepath.Join(logDir, "console.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	// Start with rotation disabled so early lines before loadConfig never
+	// rotate or prune existing backups against DefaultRotateOptions when the
+	// config specifies log_rotate off or larger thresholds.
+	rf, err := logging.OpenRotatingFile(filepath.Join(logDir, "console.log"), logging.RotateOptions{})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "crest: [warn] cannot open console.log: %v\n", err)
-		return server.Options{LogDir: logDir}, os.Stderr, func() {}
+		return server.Options{LogDir: logDir}, os.Stderr, nil, func() {}
 	}
-	console := io.MultiWriter(f, os.Stderr)
-	return server.Options{LogDir: logDir, Console: console}, console, func() { f.Close() }
+	console := &lockedMultiWriter{ws: []io.Writer{rf, os.Stderr}}
+	return server.Options{LogDir: logDir, Console: console}, console, rf, func() { rf.Close() }
 }
 
 // runner owns the live server instance so reloads can swap it atomically.
 type runner struct {
-	mu       sync.Mutex
-	confPath string
-	inst     *server.Instance
-	opts     server.Options
-	console  io.Writer
-	ui       *config.UIConfig // ui at startup; the control channel is fixed then
-	errs     chan error
-	quit     chan struct{}
-	stopOnce sync.Once
-	draining sync.WaitGroup // instances replaced by reload, finishing in-flight requests
+	mu          sync.Mutex
+	confMu      sync.Mutex // serializes /api/config saves and backup pruning
+	confPath    string
+	inst        *server.Instance
+	opts        server.Options
+	console     io.Writer
+	consoleFile *logging.RotatingFile
+	ui          *config.UIConfig // ui at startup; the control channel is fixed then
+	errs        chan error
+	quit        chan struct{}
+	stopOnce    sync.Once
+	draining    sync.WaitGroup // instances replaced by reload, finishing in-flight requests
 }
 
 // drainTimeout bounds how long a replaced instance waits for in-flight
@@ -315,6 +337,9 @@ func (ru *runner) reload() (note string, err error) {
 		return "", fmt.Errorf("%w (the running configuration is unchanged)", err)
 	}
 	ru.inst = ni
+	if ru.consoleFile != nil {
+		ru.consoleFile.SetOptions(server.ResolveLogRotate(cfg.LogRotate))
+	}
 	ru.watch(errc)
 	ru.draining.Add(1)
 	go func() {
@@ -341,6 +366,24 @@ func (ru *runner) shutdown(ctx context.Context) error {
 	case <-ctx.Done():
 	}
 	return err
+}
+
+func (ru *runner) reopenLogs() error {
+	ru.mu.Lock()
+	inst := ru.inst
+	ru.mu.Unlock()
+	var first error
+	if inst != nil {
+		if err := inst.Reopen(); err != nil {
+			first = err
+		}
+	}
+	if ru.consoleFile != nil {
+		if err := ru.consoleFile.Reopen(); err != nil && first == nil {
+			first = err
+		}
+	}
+	return first
 }
 
 func (ru *runner) requestStop() {
@@ -434,10 +477,7 @@ func newControlMux(ru *runner, token string, auth func(http.HandlerFunc) http.Ha
 		}
 	}))
 	mux.HandleFunc("/reopen", auth(func(w http.ResponseWriter, r *http.Request) {
-		ru.mu.Lock()
-		err := ru.inst.Reopen()
-		ru.mu.Unlock()
-		if err != nil {
+		if err := ru.reopenLogs(); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
@@ -655,4 +695,40 @@ func findConfig(dirs []string) (string, error) {
 
 func loadConfig(path string) (*config.Config, error) {
 	return config.LoadFile(path)
+}
+
+// testConfigFile implements "crest -t": parses the file (including nginx
+// include expansion), prints any warnings, and runs side-effect-free
+// build-level validation.
+func testConfigFile(resolved string, out, errOut io.Writer) error {
+	cfg, err := loadConfig(resolved)
+	if err != nil {
+		fmt.Fprintf(errOut, "crest: [emerg] %v\n", err)
+		return err
+	}
+	for _, w := range cfg.Warnings {
+		fmt.Fprintf(errOut, "crest: [warn] %s\n", w)
+	}
+	fmt.Fprintf(out, "crest: the configuration file %s syntax is ok\n", resolved)
+	if err := validateConfig(cfg); err != nil {
+		fmt.Fprintf(errOut, "crest: [emerg] %v\n", err)
+		fmt.Fprintf(errOut, "crest: configuration file %s test failed\n", resolved)
+		return err
+	}
+	fmt.Fprintf(out, "crest: configuration file %s test is successful\n", resolved)
+	return nil
+}
+
+// validateConfig runs a side-effect-free build-level check of cfg plus
+// control-channel UI allow-list validation. Both "-t" and /api/config use it.
+func validateConfig(cfg *config.Config) error {
+	if err := server.Validate(cfg); err != nil {
+		return err
+	}
+	if cfg.UI != nil {
+		if _, err := compileAllowList(cfg.UI.Allow); err != nil {
+			return fmt.Errorf("ui.allow: %w", err)
+		}
+	}
+	return nil
 }

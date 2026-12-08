@@ -24,10 +24,18 @@ func LoadYAML(src []byte) (*Config, error) {
 // ---- YAML schema ----------------------------------------------------------
 
 type yamlRoot struct {
-	ErrorLog *yamlErrorLog `yaml:"error_log"`
-	HTTP     *yamlHTTP     `yaml:"http"`
-	Stream   *yamlStream   `yaml:"stream"`
-	UI       *yamlUI       `yaml:"ui"`
+	ErrorLog  *yamlErrorLog  `yaml:"error_log"`
+	LogRotate *yamlLogRotate `yaml:"log_rotate"`
+	HTTP      *yamlHTTP      `yaml:"http"`
+	Stream    *yamlStream    `yaml:"stream"`
+	UI        *yamlUI        `yaml:"ui"`
+}
+
+type yamlLogRotate struct {
+	Off        bool   `yaml:"off"`
+	MaxSize    string `yaml:"max_size"`
+	MaxBackups *int   `yaml:"max_backups"`
+	MaxAge     string `yaml:"max_age"`
 }
 
 type yamlUI struct {
@@ -362,6 +370,13 @@ func (y *yamlRoot) toConfig() (*Config, error) {
 	}
 	if y.UI != nil {
 		cfg.UI = &UIConfig{Listen: y.UI.Listen, Token: y.UI.Token, Open: y.UI.Open, Allow: y.UI.Allow}
+	}
+	if y.LogRotate != nil {
+		lr, err := y.LogRotate.convert()
+		if err != nil {
+			return nil, err
+		}
+		cfg.LogRotate = lr
 	}
 	if cfg.HTTP == nil && cfg.Stream == nil {
 		return nil, fmt.Errorf("configuration has neither an http nor a stream section")
@@ -924,6 +939,35 @@ func (yss *yamlStreamServer) convert() (*StreamServer, error) {
 		s.ProxyResponses = *yss.ProxyResponses
 	}
 	return s, nil
+}
+
+func (yl *yamlLogRotate) convert() (*LogRotate, error) {
+	if yl.Off {
+		return &LogRotate{Off: true}, nil
+	}
+	lr := &LogRotate{}
+	if yl.MaxSize != "" {
+		n, err := parseSizeStr(yl.MaxSize)
+		if err != nil {
+			return nil, fmt.Errorf("log_rotate.max_size: %w", err)
+		}
+		lr.MaxSize = &n
+	}
+	if yl.MaxBackups != nil {
+		if *yl.MaxBackups < 0 {
+			return nil, fmt.Errorf("log_rotate.max_backups: must be non-negative")
+		}
+		n := *yl.MaxBackups
+		lr.MaxBackups = &n
+	}
+	if yl.MaxAge != "" {
+		t, err := parseNginxTime(yl.MaxAge)
+		if err != nil {
+			return nil, fmt.Errorf("log_rotate.max_age: %w", err)
+		}
+		lr.MaxAge = &t
+	}
+	return lr, nil
 }
 
 // normalizeListenAddr turns "8080", "*:8080" or "1.2.3.4:80" into a dial

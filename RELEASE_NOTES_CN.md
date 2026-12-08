@@ -2,6 +2,49 @@
 
 本项目遵循语义化版本。
 
+## v1.4.0 — 2026-12-08
+
+- Windows 上双击 `crest.exe`（或它的快捷方式）现在会转入后台运行：窗口先显示
+  启动信息（含管理页面地址），crest 就绪约 3 秒后自动关闭，crest 在后台继续运行。
+- 启动失败时窗口不再立即消失，而是显示错误，按回车后才关闭。此前只能去
+  `log/console.log` 里找原因。
+- 从 cmd 或 PowerShell 运行时不变，仍在前台运行。停止后台的 crest 用
+  `crest -s stop` 或管理页面的“停止服务”；输出照常写入 `log/console.log`。
+- 后台运行时，管理通道起不来（比如 `ui.listen` 固定的端口被占用）会按启动失败
+  处理：没有窗口时，它是正常停止 crest 的唯一途径。前台运行时仍然只是警告。
+- 新增单端口同时监听 HTTP 与 HTTPS：同一端口可同时声明明文 `listen` 与 `ssl`
+  `listen`（支持单个 `server` 同时开启双协议，或多个 `server` 共享同一端口并按
+  明文 / TLS 协议组严格隔离虚拟主机）。连接通过异步首字节协议嗅探自动分流
+  HTTP/1.1、TLS（含 ALPN HTTP/2）、SSE 流式响应及 `ws://` / `wss://`
+  WebSocket；慢连接占满嗅探槽位时按 FIFO 淘汰最老空闲连接以避免阻塞正常请求，
+  热重载时已嗅探及首包在途连接无损回推交接给新实例。
+- 新增 nginx `include` 指令支持：可在任意作用域引入字面文件或通配符模式（按字典序
+  展开，通配符 0 匹配静默跳过，自动忽略目录），相对路径始终锚定主配置文件所在
+  目录；支持检测循环引用（含软链接解析），语法与加载期错误/警告精确定位到子文件
+  及行号。管理台会展示当前引入的子文件列表（在线编辑器仅修改主配置文件）。
+- 新增内置按大小日志轮转并统一 `-s reopen`：文件日志（默认 `log/success.log`、
+  `log/error.log`、`log/console.log` 及显式配置的 `access_log` / `error_log`
+  文件）默认启用单文件 `50m`、保留 `10` 份、`30d` 自动轮转；轮转前先关闭句柄再
+  重命名，兼容 Windows / Win7 文件锁。可通过顶层 `log_rotate`（nginx 语法与
+  YAML 均支持）调整阈值，或用 `log_rotate off;` / `log_rotate: {off: true}`
+  关闭。`crest -s reopen` 现同时重开 `console.log` 与 `access_log` /
+  `error_log`。
+- 新增构建级无副作用配置校验与管理台原子保存：`crest -t` 与管理台保存均在主配置
+  所在目录执行完整构建级干跑校验（覆盖正则表达式、`limit_req` / `limit_conn` /
+  `proxy_cache` 区域与 `log_format` 引用、CIDR、`htpasswd`、SSL 证书与私钥匹配、
+  HTTP / stream 监听端口冲突等），全程不创建目录或文件、不绑定端口。管理台保存
+  通过同目录临时文件原子替换主配置、继承原文件权限，并保留最近 10 份时间戳备份
+  `<conf>.bak.<timestamp>`。
+
+升级注意：双击启动的 crest 不能再靠关闭窗口来停止，请用 `crest -s stop` 或管理
+页面；想留在前台，就从 cmd 运行。凡是让 crest 单独开一个窗口的启动方式都会转入
+后台，包括直接启动 `crest.exe` 的计划任务：这类任务在 crest 就绪后就算结束，
+结束任务也不会再停止 crest。此外：① 此前 nginx 配置中的 `include` 仅警告并忽略，
+升级后会实际加载子文件（字面文件缺失或子文件有误会导致加载失败，升级前请先用
+`crest -t` 检查）；② 文件日志现默认开启 50 MiB 内置轮转，若已使用外部
+`logrotate` 管理，可配置 `log_rotate off` 关闭内置轮转；③ 管理台保存产生的备份
+文件名由单一 `.bak` 改为 `<conf>.bak.<timestamp>`（自动保留最近 10 份）。
+
 ## v1.3.0 — 2026-11-24
 
 - 新增真实客户端 IP（对应 nginx 的 realip 模块）：`set_real_ip_from` 列出受信

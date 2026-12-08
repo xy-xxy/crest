@@ -105,12 +105,12 @@ func registerUI(mux *http.ServeMux, ru *runner, token string, auth func(http.Han
 			http.Error(w, "log directory disabled", http.StatusNotFound)
 			return
 		}
-		// 写入方一直以 O_APPEND 持有该文件，原地截断即可重置：
-		// 下一次写入自然落到偏移 0，无需关闭/重开，也不会留下空洞。
+		// 写入方一直以 O_APPEND 持有该文件，原地截断并同步重开以重置轮转计数。
 		if err := os.Truncate(filepath.Join(ru.opts.LogDir, name+".log"), 0); err != nil && !os.IsNotExist(err) {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
+		_ = ru.reopenLogs()
 		io.WriteString(w, "已清空 "+name+".log")
 	}))
 
@@ -122,43 +122,50 @@ func registerUI(mux *http.ServeMux, ru *runner, token string, auth func(http.Han
 				http.Error(w, err.Error(), http.StatusInternalServerError)
 				return
 			}
-			writeJSON(w, map[string]any{"path": ru.confPath, "content": string(data)})
+			ru.mu.Lock()
+			inst := ru.inst
+			ru.mu.Unlock()
+			resp := map[string]any{"path": ru.confPath, "content": string(data)}
+			if inc := inst.Includes(); len(inc) > 0 {
+				resp["includes"] = inc
+			}
+			writeJSON(w, resp)
 		case http.MethodPost:
-			body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+			body, err := io.ReadAll(io.LimitReader(r.Body, maxConfigBodyBytes+1))
 			if err != nil {
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
 			}
-			// validate through the real loader before touching the live file
-			tmp, err := os.CreateTemp("", "crest-*"+filepath.Ext(ru.confPath))
-			if err != nil {
-				http.Error(w, err.Error(), http.StatusInternalServerError)
+			if len(body) > maxConfigBodyBytes {
+				http.Error(w, "配置文件过大（超过 1MB 上限）", http.StatusRequestEntityTooLarge)
 				return
 			}
-			tmpName := tmp.Name()
-			tmp.Write(body)
-			tmp.Close()
-			_, verr := config.LoadFile(tmpName)
-			os.Remove(tmpName)
+			// Validate in-place against ru.confPath's directory so relative
+			// paths and nginx include directives resolve identically to startup.
+			cfg, verr := config.LoadBytes(ru.confPath, body)
 			if verr != nil {
 				http.Error(w, "配置校验失败: "+verr.Error(), http.StatusBadRequest)
 				return
 			}
-			if old, err := os.ReadFile(ru.confPath); err == nil {
-				// The backup is a full copy of the config, which typically
-				// carries ui.token — mirror the original's mode rather than
-				// creating a world-readable 0644 copy beside a 0600 original.
-				mode := os.FileMode(0600)
-				if fi, serr := os.Stat(ru.confPath); serr == nil {
-					mode = fi.Mode().Perm()
-				}
-				os.WriteFile(ru.confPath+".bak", old, mode)
-			}
-			if err := os.WriteFile(ru.confPath, body, 0644); err != nil {
-				http.Error(w, err.Error(), http.StatusInternalServerError)
+			if verr = validateConfig(cfg); verr != nil {
+				http.Error(w, "配置校验失败: "+verr.Error(), http.StatusBadRequest)
 				return
 			}
-			io.WriteString(w, "已保存（原文件备份为 .bak）")
+			ru.confMu.Lock()
+			bakName, serr := saveConfigAtomically(ru.confPath, body)
+			ru.confMu.Unlock()
+			if serr != nil {
+				http.Error(w, serr.Error(), http.StatusInternalServerError)
+				return
+			}
+			msg := "已保存"
+			if bakName != "" {
+				msg = fmt.Sprintf("已保存（原文件已备份为 %s）", bakName)
+			}
+			if len(cfg.Warnings) > 0 {
+				msg += "\n" + strings.Join(cfg.Warnings, "\n")
+			}
+			io.WriteString(w, msg)
 		default:
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		}
@@ -274,6 +281,7 @@ header .meta { color: var(--ink-2); font-size: 13px; }
 .dot.stopped { background: var(--danger); }
 .card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 16px 18px; }
 .card h2 { font-size: 14px; color: var(--ink-2); font-weight: 600; margin-bottom: 12px; }
+.card .conf-note { font-size: 12px; color: var(--ink-3); margin: -6px 0 10px; }
 .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 10px; }
 .tile { border: 1px solid var(--border); border-radius: 8px; padding: 10px 14px; }
 .tile .num { font-size: 24px; font-weight: 650; font-variant-numeric: tabular-nums; }
@@ -421,6 +429,7 @@ code { font-family: var(--mono); font-size: 12px; color: var(--ink-2); }
   <div class="card">
     <h2>配置文件 <code id="conf-path"></code>
       <button class="help-btn" onclick="toggleHelp()">配置帮助</button></h2>
+    <div class="conf-note" id="conf-note">仅编辑主配置文件（通过 nginx <code>include</code> 引入的子文件请在磁盘上维护，保存校验会自动包含）。</div>
     <div id="help" class="help" hidden>
       <div class="help-head"><b>配置帮助</b><button onclick="toggleHelp()" title="关闭">✕</button></div>
       <input id="help-q" placeholder="搜索配置项，如 proxy_pass、limit、ssl…" oninput="filterHelp()">
@@ -438,6 +447,12 @@ ui:
 error_log:
   path: logs/error.log          # 路径；也可写 stderr / stdout
   level: info                   # debug / info / warn / error
+
+# ===== 日志轮转（可选；不写则默认 50m / 保留 10 份 / 30d）=====
+log_rotate:
+  max_size: 50m                 # 单文件阈值，0 或 off: true 关闭内置轮转
+  max_backups: 10               # 最多保留的历史份数（0=不限）
+  max_age: 30d                  # 历史文件最长保留时间（0=不限）
 
 # ===== HTTP 服务 =====
 http:
@@ -586,6 +601,7 @@ stream:
       <table><tr><th>字段</th><th>说明</th><th>示例</th></tr>
       <tr><td>ui</td><td>管理页面：listen 地址、token 令牌、open 自动开浏览器、allow IP 白名单（仅绑 0.0.0.0 时才需要；回环或具体 IP 已限制访问面）。改后需重启</td><td>listen: 127.0.0.1:8899</td></tr>
       <tr><td>error_log</td><td>进程错误日志路径与级别（debug/info/warn/error）</td><td>{path: stderr, level: info}</td></tr>
+      <tr><td>log_rotate</td><td>内置日志轮转（默认 50m / 10 份 / 30d），覆盖 access/error/console 日志</td><td>{max_size: 50m, max_backups: 10, max_age: 30d}</td></tr>
       <tr><td>http</td><td>HTTP 服务：servers/upstreams/全局指令</td><td></td></tr>
       <tr><td>stream</td><td>L4 代理（TCP/UDP）</td><td></td></tr></table></details>
 
@@ -603,7 +619,7 @@ stream:
 
       <details><summary>servers（虚拟主机列表）</summary>
       <table><tr><th>字段</th><th>说明</th><th>示例</th></tr>
-      <tr><td>listen</td><td>监听端口列表；每项可为端口、"端口 ssl default" 简写，或 {port, ssl, default} 映射。ssl 是每项独立属性，同一端口不能既明文又 ssl</td><td>[80, {port: 443, ssl: true}]</td></tr>
+      <tr><td>listen</td><td>监听端口列表；每项可为端口、"端口 ssl default" 简写，或 {port, ssl, default} 映射。ssl 是每项独立属性，同一端口可同时配置明文与 ssl（自动识别 HTTP/HTTPS）</td><td>[80, {port: 443, ssl: true}] 或 [8080, "8080 ssl"]</td></tr>
       <tr><td>server_name</td><td>按 Host 匹配：精确 / *.foo / foo.* / ~正则</td><td>[example.com, "*.example.org"]</td></tr>
       <tr><td>root / index</td><td>静态根目录与默认页</td><td>root: dist</td></tr>
       <tr><td>ssl_certificate(_key)</td><td>PEM 证书 + 私钥；多 server 自动按 SNI 选择；TLS 下自动启用 HTTP/2</td><td>ssl_certificate: cert.pem</td></tr>
@@ -854,6 +870,11 @@ async function loadConf() {
   const r = await fetch('/api/config');
   const c = await r.json();
   document.getElementById('conf-path').textContent = c.path;
+  const note = document.getElementById('conf-note');
+  if (c.includes && c.includes.length) {
+    note.textContent = '仅编辑主配置文件；当前已通过 include 引入 ' + c.includes.length +
+      ' 个子文件（' + c.includes.join(', ') + '），子文件请在磁盘上维护。';
+  }
   document.getElementById('conf').value = c.content;
   edUpdate();
 }
@@ -940,15 +961,28 @@ async function saveConf(reload, btn) {
   btn.disabled = true; m.textContent = '校验中…'; m.className = 'msg';
   try {
     const r = await fetch('/api/config', {method: 'POST', body: document.getElementById('conf').value});
-    const t = await r.text();
-    if (!r.ok) { m.textContent = t.trim(); m.className = 'msg err'; btn.disabled = false; return; }
+    const t = (await r.text()).trim();
+    if (!r.ok) { m.textContent = t; m.className = 'msg err'; btn.disabled = false; return; }
+    const saveLines = t.split('\n').filter(Boolean);
+    const saveHead = saveLines[0] || '已保存';
+    const saveWarns = saveLines.slice(1);
     if (reload) {
       const r2 = await fetch('/reload', {method: 'POST'});
-      const t2 = await r2.text();
-      m.textContent = t.trim() + '；' + t2.trim();
-      m.className = 'msg ' + (r2.ok ? 'ok' : 'err');
+      const t2 = (await r2.text()).trim();
+      const relLines = t2.split('\n').filter(Boolean);
+      if (!r2.ok) {
+        m.textContent = saveHead + '；' + t2; m.className = 'msg err';
+      } else if (saveWarns.length || relLines.length > 1) {
+        const warns = saveWarns.concat(relLines.slice(1));
+        m.textContent = saveHead + '；' + (relLines[0] || 'reloaded') + '｜' + warns.join('；');
+        m.className = 'msg warn';
+      } else {
+        m.textContent = saveHead + '；' + t2; m.className = 'msg ok';
+      }
+    } else if (saveWarns.length) {
+      m.textContent = saveHead + '｜告警：' + saveWarns.join('；'); m.className = 'msg warn';
     } else {
-      m.textContent = t.trim(); m.className = 'msg ok';
+      m.textContent = saveHead; m.className = 'msg ok';
     }
   } catch (e) { m.textContent = '请求失败'; m.className = 'msg err'; }
   btn.disabled = false;

@@ -8,4 +8,5 @@ type Directive struct {
 	Args  []string
 	Block []Directive
 	Line  int
+	File  string // source file path when expanded via include
 }

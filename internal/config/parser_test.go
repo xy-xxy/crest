@@ -146,6 +146,7 @@ func TestParsePathDirectivesKeepBackslashes(t *testing.T) {
 		{`root C:\nginx\html;`, `C:\nginx\html`},
 		{`alias "D:\tools\release\";`, ``}, // see below: \" escapes the quote
 		{`alias "D:\tools\release\\";`, `D:\tools\release\`},
+		{`include conf.d\new*.conf;`, `conf.d\new*.conf`},
 		{`access_log C:\logs\new.log;`, `C:\logs\new.log`},
 		{`error_log "C:\temp\err.log" warn;`, `C:\temp\err.log`},
 		{`ssl_certificate \\fileserver\certs\site.crt;`, `\\fileserver\certs\site.crt`},

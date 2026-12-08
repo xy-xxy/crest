@@ -2,6 +2,8 @@
 /dist/
 /log/
 /crest.yml.bak
+/crest.yml.bak.*
+/crest.local.yml.bak.*
 /crest.yml.ctl
 
 # Personal config and its control file; crest.yml is the tracked sample.

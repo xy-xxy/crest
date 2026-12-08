@@ -4,6 +4,67 @@ A drop-in nginx alternative written in Go: single binary, zero runtime
 dependencies, natively compatible with `nginx.conf`, plus a cleaner YAML config
 format and a built-in browser admin console.
 
+## v1.4.0 — 2026-12-08
+
+- On Windows, double-clicking `crest.exe` (or a shortcut to it) now runs crest in
+  the background. The window shows the startup output, including the admin
+  console address, then closes by itself about three seconds after crest is
+  ready, and crest keeps running without a window.
+- If startup fails, the window now stays open with the error until you press
+  Enter. Previously it closed at once, and the cause was only in
+  `log/console.log`.
+- Running `crest` from cmd or PowerShell is unchanged and stays in the
+  foreground. Stop a background crest with `crest -s stop` or the admin
+  console's 停止服务 button. Its output keeps going to `log/console.log`.
+- In background mode, a control channel that fails to start (for example, a
+  fixed `ui.listen` port that is already in use) is now a startup error. Without
+  a window, the control channel is the only normal way to stop crest. Foreground
+  runs still only warn.
+- Added single-port HTTP and HTTPS listening: the same port can now declare both
+  plain and `ssl` `listen` entries, either on one `server` block or across
+  separate `server` blocks with strict plain/TLS virtual-host group isolation.
+  Asynchronous first-byte protocol detection dispatches HTTP/1.1, TLS (including
+  ALPN HTTP/2), SSE streaming responses, and `ws://` / `wss://` WebSocket
+  upgrades on one socket. Slow idle connections are evicted in FIFO order once
+  sniff slots fill so normal clients are not blocked, and pre-sniffed or
+  in-flight connections are requeued to the successor instance across a hot
+  reload without resets.
+- Added nginx `include` directive support in any scope for literal file paths and
+  glob patterns (expanded in lexicographical order; zero glob matches are skipped
+  quietly and directories are ignored), with relative paths anchored to the main
+  config file's directory. Cycle detection resolves symlinks, errors and warnings
+  report the included file and line number, and the admin console lists included
+  sub-files while editing only the main config file.
+- Added built-in size-based log rotation and unified `-s reopen`: file logs (the
+  default `log/success.log`, `log/error.log`, `log/console.log` and explicit
+  `access_log` / `error_log` file paths) now rotate automatically at `50m` with
+  `10` backups and `30d` retention by default, closing the active handle before
+  renaming for Windows/Win7 file-locking compatibility. Thresholds can be tuned
+  via top-level `log_rotate` in both nginx syntax and YAML, or disabled with
+  `log_rotate off;` / `log_rotate: {off: true}`. `crest -s reopen` now reopens
+  `console.log` together with `access_log` and `error_log`.
+- Added side-effect-free build-level config validation and atomic admin saves:
+  both `crest -t` and admin console saves run a full build-level dry-run anchored
+  to the main config directory — validating regexes, zone and `log_format`
+  references, CIDRs, `htpasswd` files, SSL certificate/key pairs, and
+  HTTP/stream listen conflicts without creating files or directories or binding
+  ports. Saving from the admin console atomically replaces the main config via a
+  same-directory temporary file, preserves file permissions, and keeps the latest
+  10 timestamped backups `<conf>.bak.<timestamp>`.
+
+Upgrade note: closing the window no longer stops a double-clicked crest. Use
+`crest -s stop` or the admin console, or run it from cmd to keep it in the
+foreground. Any launch that gives crest its own window also switches to the
+background, including a scheduled task that starts `crest.exe` directly. Such a
+task now ends once crest is up, and ending the task no longer stops crest. In
+addition: (1) `include` directives in nginx configs were previously warned about
+and ignored and now load the referenced files — a missing literal file or an
+error inside an included file will fail config loading, so verify with `crest -t`
+before upgrading; (2) file logs now enable 50 MiB built-in rotation by default —
+set `log_rotate off` if an external `logrotate` job already manages them; (3)
+admin console config backups now use `<conf>.bak.<timestamp>` (retaining the
+latest 10) instead of overwriting a single `.bak` file.
+
 ## v1.3.0 — 2026-11-24
 
 - Added real client IP support (nginx's realip module): `set_real_ip_from` lists

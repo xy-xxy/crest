@@ -13,10 +13,22 @@ const CombinedFormat = `$remote_addr - $remote_user [$time_local] "$request" $st
 
 // Config is the fully loaded, typed configuration.
 type Config struct {
-	HTTP     *HTTP
-	Stream   *Stream
-	UI       *UIConfig
-	Warnings []string
+	HTTP      *HTTP
+	Stream    *Stream
+	UI        *UIConfig
+	LogRotate *LogRotate
+	Includes  []string
+	Warnings  []string
+}
+
+// LogRotate configures built-in size-based log rotation for file logs
+// (access_log, error_log, and the default log/{success,error,console}.log).
+// Nil uses built-in defaults (50m, 10 backups, 30d).
+type LogRotate struct {
+	Off        bool
+	MaxSize    *int64         // bytes; nil = default (50m), 0 = disabled
+	MaxBackups *int           // rotated backups to retain; nil = default (10), 0 = unlimited
+	MaxAge     *time.Duration // max age of rotated backups; nil = default (30d), 0 = unlimited
 }
 
 // UIConfig pins the admin console / control channel. All fields optional:
@@ -352,10 +364,16 @@ func Load(ds []Directive) (*Config, error) {
 				}
 			}
 			cfg.UI = u
+		case "log_rotate":
+			lr, err := parseLogRotate(d)
+			if err != nil {
+				return nil, err
+			}
+			cfg.LogRotate = lr
 		case "events", "worker_processes", "worker_connections", "user", "pid", "daemon", "error_log":
 			// accepted for compatibility with real nginx.conf files
 		case "include":
-			cfg.warnf(d, `"include" is not supported yet (ignored)`)
+			cfg.warnf(d, `"include" requires loading from a file path (ignored)`)
 		default:
 			cfg.warnf(d, "unknown directive %q (ignored)", d.Name)
 		}
@@ -678,7 +696,7 @@ func loadHTTP(cfg *Config, block []Directive) (*HTTP, error) {
 				return nil, err
 			}
 			h.ProxyMaxTempFile = &n
-		case "default_type", "sendfile", "keepalive_timeout",
+		case "default_type", "types", "sendfile", "keepalive_timeout",
 			"tcp_nopush", "tcp_nodelay", "types_hash_max_size",
 			"proxy_request_buffering", "proxy_buffer_size",
 			"proxy_busy_buffers_size", "proxy_temp_file_write_size":
@@ -1725,10 +1743,54 @@ func parseGzip(g *GzipSettings, d *Directive) error {
 	return nil
 }
 
+func parseLogRotate(d *Directive) (*LogRotate, error) {
+	if d.Block != nil {
+		return nil, errDirective(d, "does not take a block")
+	}
+	if len(d.Args) == 0 {
+		return nil, errDirective(d, `needs "off" or parameters (max_size=, max_backups=, max_age=)`)
+	}
+	if len(d.Args) == 1 && d.Args[0] == "off" {
+		return &LogRotate{Off: true}, nil
+	}
+	lr := &LogRotate{}
+	for _, a := range d.Args {
+		if v, ok := strings.CutPrefix(a, "max_size="); ok {
+			n, err := parseSizeStr(v)
+			if err != nil {
+				return nil, errDirective(d, err.Error())
+			}
+			lr.MaxSize = &n
+		} else if v, ok := strings.CutPrefix(a, "max_backups="); ok {
+			n, err := strconv.Atoi(v)
+			if err != nil || n < 0 {
+				return nil, errDirective(d, fmt.Sprintf("invalid max_backups %q", v))
+			}
+			lr.MaxBackups = &n
+		} else if v, ok := strings.CutPrefix(a, "max_age="); ok {
+			t, err := parseNginxTime(v)
+			if err != nil {
+				return nil, errDirective(d, err.Error())
+			}
+			lr.MaxAge = &t
+		} else {
+			return nil, errDirective(d, fmt.Sprintf("unknown parameter %q", a))
+		}
+	}
+	return lr, nil
+}
+
+func directiveLoc(d *Directive) string {
+	if d.File != "" {
+		return fmt.Sprintf("%s:%d", d.File, d.Line)
+	}
+	return fmt.Sprintf("line %d", d.Line)
+}
+
 func (c *Config) warnf(d *Directive, format string, args ...any) {
-	c.Warnings = append(c.Warnings, fmt.Sprintf("line %d: %s", d.Line, fmt.Sprintf(format, args...)))
+	c.Warnings = append(c.Warnings, fmt.Sprintf("%s: %s", directiveLoc(d), fmt.Sprintf(format, args...)))
 }
 
 func errDirective(d *Directive, msg string) error {
-	return fmt.Errorf("line %d: directive %q %s", d.Line, d.Name, msg)
+	return fmt.Errorf("%s: directive %q %s", directiveLoc(d), d.Name, msg)
 }

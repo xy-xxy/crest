@@ -44,12 +44,19 @@ type AccessLog struct {
 	mu     sync.Mutex
 	w      io.Writer
 	closer io.Closer
-	path   string // "" for std streams; file path otherwise
+	rf     *RotatingFile
 	segs   []segment
 }
 
-// OpenAccess creates an access log. Path "" or "stdout" writes to stdout.
+// OpenAccess creates an access log with default rotation. Path "" or "stdout"
+// writes to stdout.
 func OpenAccess(path, format string) (*AccessLog, error) {
+	return OpenAccessWithRotate(path, format, DefaultRotateOptions())
+}
+
+// OpenAccessWithRotate creates an access log using the given rotation options
+// for file destinations.
+func OpenAccessWithRotate(path, format string, opts RotateOptions) (*AccessLog, error) {
 	l := &AccessLog{segs: parseFormat(format)}
 	switch path {
 	case "", "-", "stdout", "/dev/stdout":
@@ -57,13 +64,13 @@ func OpenAccess(path, format string) (*AccessLog, error) {
 	case "stderr", "/dev/stderr":
 		l.w = os.Stderr
 	default:
-		f, err := openLogFile(path)
+		rf, err := OpenRotatingFile(path, opts)
 		if err != nil {
 			return nil, err
 		}
-		l.w = f
-		l.closer = f
-		l.path = path
+		l.w = rf
+		l.closer = rf
+		l.rf = rf
 	}
 	return l, nil
 }
@@ -71,21 +78,15 @@ func OpenAccess(path, format string) (*AccessLog, error) {
 // Reopen closes and reopens the backing file so an external rotator can move
 // it aside, mirroring nginx's "reopen" signal. No-op for std streams.
 func (l *AccessLog) Reopen() error {
-	if l == nil || l.path == "" {
+	if l == nil {
 		return nil
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.closer != nil {
-		l.closer.Close()
+	if l.rf == nil || l.w == nil {
+		return nil
 	}
-	f, err := openLogFile(l.path)
-	if err != nil {
-		return err
-	}
-	l.w = f
-	l.closer = f
-	return nil
+	return l.rf.Reopen()
 }
 
 func (l *AccessLog) Log(r AccessRecord) {
@@ -103,14 +104,23 @@ func (l *AccessLog) Log(r AccessRecord) {
 	buf = append(buf, '\n')
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.w.Write(buf)
+	if l.w == nil {
+		return
+	}
+	_, _ = l.w.Write(buf)
 }
 
 func (l *AccessLog) Close() {
-	if l == nil || l.closer == nil {
+	if l == nil {
 		return
 	}
-	l.closer.Close()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closer != nil {
+		l.closer.Close()
+		l.closer = nil
+	}
+	l.w = nil
 }
 
 // SplitAccessLog routes successful responses (status < 400) and failures
@@ -121,11 +131,15 @@ type SplitAccessLog struct {
 }
 
 func OpenSplit(successPath, failPath, format string) (*SplitAccessLog, error) {
-	s, err := OpenAccess(successPath, format)
+	return OpenSplitWithRotate(successPath, failPath, format, DefaultRotateOptions())
+}
+
+func OpenSplitWithRotate(successPath, failPath, format string, opts RotateOptions) (*SplitAccessLog, error) {
+	s, err := OpenAccessWithRotate(successPath, format, opts)
 	if err != nil {
 		return nil, err
 	}
-	f, err := OpenAccess(failPath, format)
+	f, err := OpenAccessWithRotate(failPath, format, opts)
 	if err != nil {
 		s.Close()
 		return nil, err
@@ -134,6 +148,9 @@ func OpenSplit(successPath, failPath, format string) (*SplitAccessLog, error) {
 }
 
 func (s *SplitAccessLog) Log(r AccessRecord) {
+	if s == nil {
+		return
+	}
 	if r.Status >= 400 {
 		s.fail.Log(r)
 	} else {
@@ -142,11 +159,17 @@ func (s *SplitAccessLog) Log(r AccessRecord) {
 }
 
 func (s *SplitAccessLog) Close() {
+	if s == nil {
+		return
+	}
 	s.success.Close()
 	s.fail.Close()
 }
 
 func (s *SplitAccessLog) Reopen() error {
+	if s == nil {
+		return nil
+	}
 	if err := s.success.Reopen(); err != nil {
 		return err
 	}

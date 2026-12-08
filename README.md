@@ -4,12 +4,12 @@
 </tr></table>
 
 ![Go](https://img.shields.io/badge/Go-1.20%2B-00ADD8?logo=go&logoColor=white)
-![Version](https://img.shields.io/badge/version-v1.3.0-17a2c6)
+![Version](https://img.shields.io/badge/version-v1.4.0-17a2c6)
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20(amd64%2Farm64)-555)
 ![Tests](https://img.shields.io/badge/tests-9%20packages%20passing-brightgreen)
 ![Config](https://img.shields.io/badge/config-nginx.conf%20%2B%20YAML-17a2c6)
 
-> Release notes: [English](RELEASE_NOTES_EN.md) · [中文](RELEASE_NOTES_CN.md) — current version **v1.3.0**
+> Release notes: [English](RELEASE_NOTES_EN.md) · [中文](RELEASE_NOTES_CN.md) — current version **v1.4.0**
 
 crest is a single-binary, zero-dependency web server and reverse proxy. It runs
 your existing `nginx.conf` as-is, adds a cleaner native YAML format, and ships a
@@ -119,7 +119,8 @@ After starting, visit <http://localhost:8080/> (static page) and
 
 | Context | Directives |
 |---|---|
-| main | `http` `stream` (`events` / `worker_processes` etc. are accepted but ignored) |
+| main | `http` `stream` `ui` `log_rotate` (top-level built-in size/count/age log rotation; `events` / `worker_processes` etc. are accepted but ignored) |
+| any scope | `include` (file or glob patterns & nested includes, resolved relative to the main config directory) |
 | http | `server` `upstream` `log_format` `access_log` `error_log` `root` `index` `gzip*` `limit_req_zone` `limit_conn_zone` `proxy_cache_path` `client_max_body_size` `server_tokens` `block_actuator` `ssl_protocols` `expires` `proxy_buffering` `proxy_buffers` `proxy_max_temp_file_size` |
 | server | `listen` (with `ssl` / `default`) `server_name` `root` `index` `access_log` `location` `rewrite` `ssl_certificate` `ssl_certificate_key` `gzip*` `limit_req` `limit_conn` `proxy_cache` `proxy_cache_valid` `error_page` `client_max_body_size` `server_tokens` `block_actuator` `ssl_protocols` `expires` `proxy_buffering` `proxy_buffers` `proxy_max_temp_file_size` |
 | location | `root` `alias` `index` `proxy_pass` `return` `rewrite` `try_files` (incl. `@named`) `gzip*` `limit_req` `limit_conn` `proxy_cache` `proxy_cache_valid` `proxy_set_header` `proxy_cookie_path` `proxy_redirect` `proxy_hide_header` `proxy_pass_header` `client_max_body_size` `add_header` `allow`/`deny` `auth_basic`/`auth_basic_user_file` `autoindex` `expires` `proxy_connect_timeout`/`proxy_read_timeout` `proxy_buffering`/`proxy_buffers`/`proxy_max_temp_file_size` |
@@ -159,7 +160,15 @@ Note: `error.log` here records **failed HTTP requests**; process-level errors
   away, which is exactly when you need them.
 - The `listening on` line in `console.log` is info level and filtered out by the
   default `error` level; set `error_log.level` to `info` to see it.
-- Pair with `crest -s reopen` for log rotation.
+- **Built-in log rotation**: all file logs — the default `log/success.log`,
+  `log/error.log`, `log/console.log` as well as explicit `access_log` /
+  `error_log` file paths — rotate automatically by default (**50 MiB** / **10
+  backups** / **30 days**). Adjust at top level (`log_rotate max_size=50m
+  max_backups=10 max_age=30d;` in nginx syntax, or `log_rotate: {max_size: 50m,
+  max_backups: 10, max_age: 30d}` in YAML), or disable built-in rotation with
+  `log_rotate off;` / `log_rotate: {off: true}`.
+- `crest -s reopen` reopens `console.log` together with `access_log` and
+  `error_log` (for external `logrotate` workflows).
 
 ## Ops commands
 
@@ -270,9 +279,14 @@ Features:
 - **Log viewer**: tail 200 lines of success.log / error.log / console.log,
   auto-refresh, line numbers, and a **clear** button for the log on screen
   (truncates in place, so the running server keeps writing to it)
-- **In-browser config editor**: VS Code-style syntax highlighting; validated by
-  the real parser before saving (a bad config is rejected with 400), auto-backup
-  to `.bak`, one-click "save & reload"; a config help drawer with a full annotated example
+- **In-browser config editor**: VS Code-style syntax highlighting; runs a
+  same-directory build-level dry-run before saving (relative paths and `include`
+  globs resolve against the main config directory, and a bad config is rejected
+  with 400 without touching disk); atomically replaces the main config file and
+  writes timestamped backups `<conf>.bak.<timestamp>` (retaining the latest 10);
+  when `include` is used, displays the list of included sub-files while editing
+  only the main config file; one-click "save & reload"; a config help drawer
+  with a full annotated example
 
 The page is a single self-contained HTML file (no external assets), light/dark
 theme aware, and works on Windows / Linux.
@@ -370,7 +384,12 @@ same address; hostnames are compared as written, so changing `localhost:80` to
   redirect or a `=404`-style status — ready for SPAs
 - **HTTPS**: `listen 443 ssl` + `ssl_certificate`/`ssl_certificate_key`, certs
   chosen by SNI on `server_name`; the standard library negotiates **HTTP/2**
-  automatically. TLS 1.2 minimum by default (`ssl_protocols` to override)
+  automatically. TLS 1.2 minimum by default (`ssl_protocols` to override).
+  Declaring both plain and `ssl` `listen` entries on the same port (in one
+  `server` block or across separate `server` blocks, e.g.
+  `listen: [8080, "8080 ssl"]` or `listen 8080; listen 8080 ssl;`) automatically
+  serves **HTTP and HTTPS on that single port** via first-byte TLS detection,
+  with plain HTTP and SSL virtual hosts isolated by protocol
 - **gzip**: filtered by Content-Type (`text/html` always), `gzip_min_length`
   threshold, 206 / already-encoded responses skipped
 - **connection acceptance**: each HTTP listener has a bounded 512-connection
@@ -465,10 +484,9 @@ separate headroom. See [the reproducible performance report](docs/performance.md
 for tested workloads and the connection-burst limit; it is not a guarantee for
 arbitrary concurrency, payloads or deployment hardware.
 
-Single-process, multi-goroutine model — no master/worker. One port cannot mix ssl
-and plain. Requests with a body are not retried on upstream failure (the body may
-already be consumed). Single cached object capped at 8MB (larger ones pass
-through uncached).
+Single-process, multi-goroutine model — no master/worker. Requests with a body
+are not retried on upstream failure (the body may already be consumed). Single
+cached object capped at 8MB (larger ones pass through uncached).
 
 - **TODO**: FastCGI (for PHP setups), `proxy_cache` index persistence, TLS
   termination for stream
@@ -496,7 +514,7 @@ By default the script uses
 `WIN7_GOROOT=/path/to/go1.20.14 ./build.sh` to use another installation.
 The other three targets continue using `go` from PATH. No global SDK settings
 are changed; a missing or incorrect Win7 SDK stops the script before building.
-Build outputs default to `dist/`. Use `OUTPUT_DIR=dist/v1.3.0 ./build.sh` for
+Build outputs default to `dist/`. Use `OUTPUT_DIR=dist/v1.4.0 ./build.sh` for
 a versioned directory. Download packaged binaries from
 [GitHub Releases](https://github.com/xy-xxy/crest/releases); release binaries
 and checksums are no longer tracked at the repository root.

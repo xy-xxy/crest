@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -37,6 +38,8 @@ type Instance struct {
 
 	cfg           *config.Config
 	opts          Options
+	logRotate     logging.RotateOptions
+	dryRun        bool
 	errLog        *logging.ErrorLog
 	defaultAccess logging.AccessLogger
 	accessLogs    map[string]*logging.AccessLog
@@ -87,11 +90,11 @@ type AddrStats struct {
 func (i *Instance) Stats() Stats {
 	s := Stats{Started: i.started}
 	for _, a := range i.Addrs {
-		s.Total += atomic.LoadInt64(&a.stTotal)
-		s.C2xx += atomic.LoadInt64(&a.st2xx)
-		s.C3xx += atomic.LoadInt64(&a.st3xx)
-		s.C4xx += atomic.LoadInt64(&a.st4xx)
-		s.C5xx += atomic.LoadInt64(&a.st5xx)
+		s.Total += a.stTotal.Load()
+		s.C2xx += a.st2xx.Load()
+		s.C3xx += a.st3xx.Load()
+		s.C4xx += a.st4xx.Load()
+		s.C5xx += a.st5xx.Load()
 	}
 	return s
 }
@@ -102,11 +105,11 @@ func (i *Instance) StatsByAddr() []AddrStats {
 	for _, a := range i.Addrs {
 		out = append(out, AddrStats{
 			Addr:  a.Addr,
-			Total: atomic.LoadInt64(&a.stTotal),
-			C2xx:  atomic.LoadInt64(&a.st2xx),
-			C3xx:  atomic.LoadInt64(&a.st3xx),
-			C4xx:  atomic.LoadInt64(&a.st4xx),
-			C5xx:  atomic.LoadInt64(&a.st5xx),
+			Total: a.stTotal.Load(),
+			C2xx:  a.st2xx.Load(),
+			C3xx:  a.st3xx.Load(),
+			C4xx:  a.st4xx.Load(),
+			C5xx:  a.st5xx.Load(),
 		})
 	}
 	return out
@@ -121,28 +124,64 @@ func (i *Instance) StreamAddrs() []string {
 	return out
 }
 
+// Includes returns the sorted list of files pulled in via nginx include
+// directives for this instance's configuration, if any.
+func (i *Instance) Includes() []string {
+	if i == nil || i.cfg == nil || len(i.cfg.Includes) == 0 {
+		return nil
+	}
+	out := make([]string, len(i.cfg.Includes))
+	copy(out, i.cfg.Includes)
+	return out
+}
+
 // AddrServer dispatches requests on one listen address to its virtual hosts.
 type AddrServer struct {
-	Addr    string
-	group   *hostGroup
-	inst    *Instance
-	http    *http.Server
-	view    *listenerView // what http accepts from; closing it keeps the socket
-	tlsConf *tls.Config
+	Addr       string
+	plainGroup *hostGroup
+	sslGroup   *hostGroup
+	inst       *Instance
+	http       *http.Server
+	view       *listenerView      // what http accepts from; closing it keeps the socket
+	dual       *dualProtoListener // non-nil on mixed HTTP+HTTPS ports
+	tlsConf    *tls.Config
 
-	stTotal, st2xx, st3xx, st4xx, st5xx int64 // atomic request counters
+	stTotal, st2xx, st3xx, st4xx, st5xx atomic.Int64 // atomic request counters
 }
 
 // Options configures runtime log routing. When set and the config does not
 // specify its own paths, crest splits access records into success/fail logs
 // and writes process/error messages to Console.
 type Options struct {
-	// LogDir is the directory for the default success.log / fail.log split.
+	// LogDir is the directory for the default success.log / error.log split.
 	// Empty disables the split (access logs go to stdout as before).
 	LogDir string
 	// Console receives process messages and the error log (typically a tee of
 	// stderr and console.log). Nil keeps the error log on stderr.
 	Console io.Writer
+	// LogRotate optionally overrides cfg.LogRotate for file logs.
+	LogRotate *logging.RotateOptions
+}
+
+// ResolveLogRotate merges cfg's log_rotate settings with built-in defaults.
+func ResolveLogRotate(lr *config.LogRotate) logging.RotateOptions {
+	opts := logging.DefaultRotateOptions()
+	if lr == nil {
+		return opts
+	}
+	if lr.Off {
+		return logging.RotateOptions{}
+	}
+	if lr.MaxSize != nil {
+		opts.MaxSize = *lr.MaxSize
+	}
+	if lr.MaxBackups != nil {
+		opts.MaxBackups = *lr.MaxBackups
+	}
+	if lr.MaxAge != nil {
+		opts.MaxAge = *lr.MaxAge
+	}
+	return opts
 }
 
 func New(cfg *config.Config) (*Instance, error) {
@@ -153,6 +192,22 @@ func NewWithOptions(cfg *config.Config, opts Options) (*Instance, error) {
 	return NewReplacing(cfg, opts, nil)
 }
 
+// Validate runs a full build-level dry-run of cfg without creating any files
+// or directories, opening log/cache handles, or binding sockets. It catches
+// errors that syntax parsing cannot: invalid regexes, unknown zones or
+// log_formats, bad allow/deny CIDRs, unreadable or mismatched SSL certs and
+// htpasswd files, missing SSL certificates, and duplicate listen addresses.
+func Validate(cfg *config.Config) error {
+	inst, err := newInstance(cfg, Options{}, nil, true)
+	if err != nil {
+		return err
+	}
+	if _, err := inst.socketNeeds(); err != nil {
+		return err
+	}
+	return nil
+}
+
 // NewReplacing builds an instance to start with StartReplacing(prev). Zones
 // whose definition is unchanged keep prev's live state, as nginx keeps shared
 // memory zones across a reload: the proxy_cache index and files, limit_req
@@ -160,6 +215,10 @@ func NewWithOptions(cfg *config.Config, opts Options) (*Instance, error) {
 // draining. prev keeps owning its caches until StartReplacing succeeds, so a
 // rejected reload leaves them intact. prev must not be shut down meanwhile.
 func NewReplacing(cfg *config.Config, opts Options, prev *Instance) (*Instance, error) {
+	return newInstance(cfg, opts, prev, false)
+}
+
+func newInstance(cfg *config.Config, opts Options, prev *Instance, dryRun bool) (*Instance, error) {
 	h := cfg.HTTP
 	errPath, errLevel := "", "error"
 	if h != nil {
@@ -169,19 +228,36 @@ func NewReplacing(cfg *config.Config, opts Options, prev *Instance) (*Instance, 
 	if !ok {
 		level = logging.LevelError
 	}
+	rot := ResolveLogRotate(cfg.LogRotate)
+	if opts.LogRotate != nil {
+		rot = *opts.LogRotate
+	}
 	var errLog *logging.ErrorLog
 	var err error
-	// Console is a tee of stderr and log/console.log, so an unset error_log
-	// and an explicit "stderr" both belong there: writing to the bare stderr
-	// of a detached process (a Windows service, a double-clicked exe) throws
-	// the diagnostics away, and console.log is documented as the home for
-	// runtime errors.
-	if isStderrPath(errPath) && opts.Console != nil {
+	if dryRun {
+		if err := checkLogFilePath("error_log", errPath); err != nil {
+			return nil, err
+		}
+		errLog = logging.OpenErrorWriter(io.Discard, level)
+	} else if isStderrPath(errPath) && opts.Console != nil {
+		// Console is a tee of stderr and log/console.log, so an unset error_log
+		// and an explicit "stderr" both belong there: writing to the bare stderr
+		// of a detached process (a Windows service, a double-clicked exe) throws
+		// the diagnostics away, and console.log is documented as the home for
+		// runtime errors.
 		errLog = logging.OpenErrorWriter(opts.Console, level)
-	} else if errLog, err = logging.OpenError(errPath, level); err != nil {
+	} else if errLog, err = logging.OpenErrorWithRotate(errPath, level, rot); err != nil {
 		return nil, err
 	}
-	inst := &Instance{cfg: cfg, opts: opts, errLog: errLog, accessLogs: map[string]*logging.AccessLog{}, started: time.Now(), prev: prev}
+	inst := &Instance{cfg: cfg, opts: opts, logRotate: rot, dryRun: dryRun, errLog: errLog, accessLogs: map[string]*logging.AccessLog{}, started: time.Now(), prev: prev}
+	committed := false
+	if !dryRun {
+		defer func() {
+			if !committed {
+				inst.closeOwnedResources()
+			}
+		}()
+	}
 	if h != nil {
 		if _, err := inst.setupHTTP(h); err != nil {
 			return nil, err
@@ -192,7 +268,46 @@ func NewReplacing(cfg *config.Config, opts Options, prev *Instance) (*Instance, 
 			return nil, err
 		}
 	}
+	committed = true
 	return inst, nil
+}
+
+// isSpecialLogPath reports pseudo-paths that do not map to filesystem files.
+func isSpecialLogPath(p string) bool {
+	switch p {
+	case "", "off", "-", "stdout", "stderr", "/dev/stdout", "/dev/stderr":
+		return true
+	}
+	return false
+}
+
+// checkLogFilePath performs a read-only sanity check used during dry-run
+// validation without creating files or directories.
+func checkLogFilePath(kind, p string) error {
+	if isSpecialLogPath(p) {
+		return nil
+	}
+	if fi, err := os.Stat(p); err == nil && fi.IsDir() {
+		return fmt.Errorf("%s %q is a directory", kind, p)
+	}
+	return nil
+}
+
+// closeOwnedResources releases log and cache handles opened during a failed
+// newInstance call without touching caches borrowed from prev.
+func (i *Instance) closeOwnedResources() {
+	for _, al := range i.accessLogs {
+		al.Close()
+	}
+	for name, c := range i.caches {
+		if !i.borrowedCaches[name] {
+			c.Close()
+		}
+	}
+	if i.defaultAccess != nil {
+		i.defaultAccess.Close()
+	}
+	i.errLog.Close()
 }
 
 // isStderrPath reports the error_log destinations that the console tee
@@ -212,13 +327,23 @@ func (inst *Instance) setupHTTP(h *config.HTTP) (*Instance, error) {
 		return nil, err
 	}
 	if h.AccessLog != "off" {
-		if h.AccessLog == "" && inst.opts.LogDir != "" {
+		if inst.dryRun {
+			if _, ok := inst.cfg.HTTP.LogFormats[h.AccessLogFormat]; !ok {
+				return nil, fmt.Errorf("unknown log_format %q", h.AccessLogFormat)
+			}
+			if err := checkLogFilePath("access_log", h.AccessLog); err != nil {
+				return nil, err
+			}
+		} else if h.AccessLog == "" && inst.opts.LogDir != "" {
 			// no explicit access_log: split into success.log / error.log
-			format := inst.cfg.HTTP.LogFormats[h.AccessLogFormat]
-			sal, alErr := logging.OpenSplit(
+			format, ok := inst.cfg.HTTP.LogFormats[h.AccessLogFormat]
+			if !ok {
+				return nil, fmt.Errorf("unknown log_format %q", h.AccessLogFormat)
+			}
+			sal, alErr := logging.OpenSplitWithRotate(
 				filepath.Join(inst.opts.LogDir, "success.log"),
 				filepath.Join(inst.opts.LogDir, "error.log"),
-				format)
+				format, inst.logRotate)
 			if alErr != nil {
 				return nil, alErr
 			}
@@ -256,6 +381,15 @@ func (inst *Instance) setupHTTP(h *config.HTTP) (*Instance, error) {
 	}
 	inst.caches = map[string]*cache.Cache{}
 	for name, dir := range h.CachePaths {
+		if inst.dryRun {
+			if fi, err := os.Stat(dir); err == nil && !fi.IsDir() {
+				return nil, fmt.Errorf("proxy_cache_path %q: exists and is not a directory", dir)
+			}
+			// Register a sentinel so proxy_cache zone references validate
+			// without creating the directory on disk.
+			inst.caches[name] = &cache.Cache{}
+			continue
+		}
 		if c := inst.prev.keptCache(name, dir); c != nil {
 			inst.caches[name] = c
 			if inst.borrowedCaches == nil {
@@ -270,49 +404,69 @@ func (inst *Instance) setupHTTP(h *config.HTTP) (*Instance, error) {
 		}
 		inst.caches[name] = c
 	}
-	groups := map[string]*hostGroup{}
-	sslAddr := map[string]bool{}
+	type addrGroup struct {
+		addr       string
+		plainGroup *hostGroup
+		sslGroup   *hostGroup
+	}
+	groups := map[socketKey]*addrGroup{}
 	for _, sv := range h.Servers {
 		v, err := inst.buildVHost(sv, pools)
 		if err != nil {
 			return nil, fmt.Errorf("server (line %d): %w", sv.Line, err)
 		}
 		for _, ln := range sv.Listens {
-			if prev, seen := sslAddr[ln.Addr]; seen && prev != ln.SSL {
-				return nil, fmt.Errorf("listen %s: mixing ssl and plain listeners on one address is not supported", ln.Addr)
+			key := addrKey(listenNetwork(ln.Addr), ln.Addr)
+			ag := groups[key]
+			if ag == nil {
+				ag = &addrGroup{addr: ln.Addr}
+				groups[key] = ag
 			}
-			sslAddr[ln.Addr] = ln.SSL
-			g := groups[ln.Addr]
-			if g == nil {
-				g = &hostGroup{}
-				groups[ln.Addr] = g
+			var g *hostGroup
+			if ln.SSL {
+				if ag.sslGroup == nil {
+					ag.sslGroup = &hostGroup{}
+				}
+				g = ag.sslGroup
+			} else {
+				if ag.plainGroup == nil {
+					ag.plainGroup = &hostGroup{}
+				}
+				g = ag.plainGroup
 			}
-			g.vhosts = append(g.vhosts, v)
-			if ln.Default && g.def == nil {
-				g.def = v
-			}
+			addVHostToGroup(g, v, ln.Default)
 		}
 	}
-	addrs := make([]string, 0, len(groups))
-	for addr := range groups {
-		addrs = append(addrs, addr)
+	ordered := make([]*addrGroup, 0, len(groups))
+	for _, ag := range groups {
+		ordered = append(ordered, ag)
 	}
-	sort.Strings(addrs)
-	for _, addr := range addrs {
-		g := groups[addr]
-		if g.def == nil {
-			g.def = g.vhosts[0]
+	sort.Slice(ordered, func(i, j int) bool {
+		return ordered[i].addr < ordered[j].addr
+	})
+	for _, ag := range ordered {
+		if ag.plainGroup != nil && ag.plainGroup.def == nil {
+			ag.plainGroup.def = ag.plainGroup.vhosts[0]
 		}
-		a := &AddrServer{Addr: addr, group: g, inst: inst}
-		if sslAddr[addr] {
-			for _, v := range g.vhosts {
+		if ag.sslGroup != nil && ag.sslGroup.def == nil {
+			ag.sslGroup.def = ag.sslGroup.vhosts[0]
+		}
+		a := &AddrServer{
+			Addr:       ag.addr,
+			plainGroup: ag.plainGroup,
+			sslGroup:   ag.sslGroup,
+			inst:       inst,
+		}
+		if ag.sslGroup != nil {
+			sslGroup := ag.sslGroup
+			for _, v := range sslGroup.vhosts {
 				if v.cert == nil {
-					return nil, fmt.Errorf("listen %s: server (line %d) has no ssl_certificate", addr, v.cfg.Line)
+					return nil, fmt.Errorf("listen %s: server (line %d) has no ssl_certificate", ag.addr, v.cfg.Line)
 				}
 			}
 			// ssl_protocols：默认 server 优先，其次 http 层；未配置则 1.2+
 			minV, maxV := uint16(tls.VersionTLS12), uint16(0)
-			prots := g.def.cfg.SSLProtocols
+			prots := sslGroup.def.cfg.SSLProtocols
 			if len(prots) == 0 {
 				prots = h.SSLProtocols
 			}
@@ -332,17 +486,34 @@ func (inst *Instance) setupHTTP(h *config.HTTP) (*Instance, error) {
 				// TLS 1.0/1.1 已被 RFC 8996 弃用；默认最低 1.2
 				MinVersion: minV,
 				MaxVersion: maxV,
+				NextProtos: []string{"h2", "http/1.1"},
 				GetCertificate: func(chi *tls.ClientHelloInfo) (*tls.Certificate, error) {
-					if v := g.match(chi.ServerName); v != nil && v.cert != nil {
+					if v := sslGroup.match(chi.ServerName); v != nil && v.cert != nil {
 						return v.cert, nil
 					}
-					return g.def.cert, nil
+					return sslGroup.def.cert, nil
 				},
 			}
 		}
 		inst.Addrs = append(inst.Addrs, a)
 	}
 	return inst, nil
+}
+
+func addVHostToGroup(g *hostGroup, v *vhost, isDefault bool) {
+	exists := false
+	for _, existing := range g.vhosts {
+		if existing == v {
+			exists = true
+			break
+		}
+	}
+	if !exists {
+		g.vhosts = append(g.vhosts, v)
+	}
+	if isDefault && g.def == nil {
+		g.def = v
+	}
 }
 
 func (i *Instance) buildVHost(sv *config.Server, pools map[string]upstream.Pool) (*vhost, error) {
@@ -858,16 +1029,35 @@ func (i *Instance) openAccessLog(path, formatName string) (*logging.AccessLog, e
 	if !ok {
 		return nil, fmt.Errorf("unknown log_format %q", formatName)
 	}
+	if i.dryRun {
+		if err := checkLogFilePath("access_log", path); err != nil {
+			return nil, err
+		}
+		return nil, nil
+	}
 	key := path + "\x00" + formatName
 	if al, ok := i.accessLogs[key]; ok {
 		return al, nil
 	}
-	al, err := logging.OpenAccess(path, format)
+	al, err := logging.OpenAccessWithRotate(path, format, i.logRotate)
 	if err != nil {
 		return nil, err
 	}
 	i.accessLogs[key] = al
 	return al, nil
+}
+
+func (a *AddrServer) selectGroup(r *http.Request) *hostGroup {
+	if r.TLS != nil {
+		if a.sslGroup != nil {
+			return a.sslGroup
+		}
+		return a.plainGroup
+	}
+	if a.plainGroup != nil {
+		return a.plainGroup
+	}
+	return a.sslGroup
 }
 
 func (a *AddrServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -878,7 +1068,10 @@ func (a *AddrServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	} else {
 		r = vars.WithExtras(r, nil)
 	}
-	v := a.group.match(r.Host)
+	var v *vhost
+	if g := a.selectGroup(r); g != nil {
+		v = g.match(r.Host)
+	}
 	var protectActuator bool
 	var realip *realIP
 	if v != nil {
@@ -910,16 +1103,16 @@ func (a *AddrServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if status == 0 {
 		status = http.StatusOK
 	}
-	atomic.AddInt64(&a.stTotal, 1)
+	a.stTotal.Add(1)
 	switch {
 	case status < 300:
-		atomic.AddInt64(&a.st2xx, 1)
+		a.st2xx.Add(1)
 	case status < 400:
-		atomic.AddInt64(&a.st3xx, 1)
+		a.st3xx.Add(1)
 	case status < 500:
-		atomic.AddInt64(&a.st4xx, 1)
+		a.st4xx.Add(1)
 	default:
-		atomic.AddInt64(&a.st5xx, 1)
+		a.st5xx.Add(1)
 	}
 	al := a.inst.defaultAccess
 	if v != nil && v.accessSet {
@@ -1122,12 +1315,19 @@ func (i *Instance) StartReplacing(old *Instance) (<-chan error, error) {
 	for _, a := range i.Addrs {
 		a.http = &http.Server{Addr: a.Addr, Handler: a, TLSConfig: a.tlsConf}
 		a.view = i.sockets[httpKey(a)].ln.view()
-		go func(a *AddrServer, ln net.Listener) {
+		if a.plainGroup != nil && a.sslGroup != nil {
+			a.dual = newDualProtoListener(a.view, a.tlsConf)
+		}
+		go func(a *AddrServer, ln net.Listener, dual *dualProtoListener) {
 			var err error
-			if a.tlsConf != nil {
+			switch {
+			case dual != nil:
+				i.errLog.Logf(logging.LevelInfo, "listening on %s (http+ssl)", a.Addr)
+				err = a.http.Serve(dual)
+			case a.sslGroup != nil:
 				i.errLog.Logf(logging.LevelInfo, "listening on %s (ssl)", a.Addr)
 				err = a.http.ServeTLS(ln, "", "")
-			} else {
+			default:
 				i.errLog.Logf(logging.LevelInfo, "listening on %s", a.Addr)
 				err = a.http.Serve(ln)
 			}
@@ -1136,7 +1336,7 @@ func (i *Instance) StartReplacing(old *Instance) (<-chan error, error) {
 			if err != nil && err != http.ErrServerClosed && !i.closed.Load() {
 				errc <- fmt.Errorf("listen %s: %w", a.Addr, err)
 			}
-		}(a, a.view)
+		}(a, a.view, a.dual)
 	}
 	if len(needs) > 0 {
 		i.ready.Store(true)
@@ -1201,6 +1401,9 @@ func (i *Instance) Shutdown(ctx context.Context) error {
 		}
 		if err := a.http.Shutdown(ctx); err != nil && first == nil {
 			first = err
+		}
+		if a.dual != nil {
+			_ = a.dual.Close()
 		}
 	}
 	// After the drain, so in-flight requests keep their connections. Any that

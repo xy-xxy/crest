@@ -18,7 +18,20 @@ func LoadFile(path string) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	return LoadBytes(path, data)
+}
+
+// LoadBytes parses configuration bytes as if they were loaded from path:
+// extension detection, error messages, nginx include resolution, and relative
+// filesystem paths all anchor to path's directory without requiring a
+// temporary file on disk.
+func LoadBytes(path string, data []byte) (*Config, error) {
+	base := filepath.Dir(path)
+	if abs, err := filepath.Abs(path); err == nil {
+		base = filepath.Dir(abs)
+	}
 	var cfg *Config
+	var err error
 	lower := strings.ToLower(path)
 	if strings.HasSuffix(lower, ".yml") || strings.HasSuffix(lower, ".yaml") || looksLikeYAML(data) {
 		if cfg, err = LoadYAML(data); err != nil {
@@ -29,13 +42,14 @@ func LoadFile(path string) (*Config, error) {
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", path, err)
 		}
-		if cfg, err = Load(ds); err != nil {
+		expanded, includes, err := expandIncludes(ds, path, base)
+		if err != nil {
 			return nil, fmt.Errorf("%s: %w", path, err)
 		}
-	}
-	base := filepath.Dir(path)
-	if abs, err := filepath.Abs(path); err == nil {
-		base = filepath.Dir(abs)
+		if cfg, err = Load(expanded); err != nil {
+			return nil, fmt.Errorf("%s: %w", path, err)
+		}
+		cfg.Includes = includes
 	}
 	cfg.resolvePaths(base)
 	return cfg, nil
@@ -120,7 +134,9 @@ func looksLikeYAML(data []byte) bool {
 		}
 		return strings.HasPrefix(t, "http:") ||
 			strings.HasPrefix(t, "stream:") ||
-			strings.HasPrefix(t, "error_log:")
+			strings.HasPrefix(t, "error_log:") ||
+			strings.HasPrefix(t, "log_rotate:") ||
+			strings.HasPrefix(t, "ui:")
 	}
 	return false
 }

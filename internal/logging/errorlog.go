@@ -42,48 +42,50 @@ type ErrorLog struct {
 	mu     sync.Mutex
 	w      io.Writer
 	closer io.Closer
-	path   string
+	rf     *RotatingFile
 	min    Level
 }
 
-// OpenError creates an error log. Path "" or "stderr" writes to stderr.
+// OpenError creates an error log with default rotation. Path "" or "stderr"
+// writes to stderr.
 func OpenError(path string, min Level) (*ErrorLog, error) {
+	return OpenErrorWithRotate(path, min, DefaultRotateOptions())
+}
+
+// OpenErrorWithRotate creates an error log using the given rotation options
+// for file destinations.
+func OpenErrorWithRotate(path string, min Level, opts RotateOptions) (*ErrorLog, error) {
 	switch path {
 	case "", "stderr", "/dev/stderr":
 		return &ErrorLog{w: os.Stderr, min: min}, nil
 	case "-", "stdout", "/dev/stdout":
 		return &ErrorLog{w: os.Stdout, min: min}, nil
 	}
-	f, err := openLogFile(path)
+	rf, err := OpenRotatingFile(path, opts)
 	if err != nil {
 		return nil, err
 	}
-	return &ErrorLog{w: f, closer: f, path: path, min: min}, nil
+	return &ErrorLog{w: rf, closer: rf, rf: rf, min: min}, nil
 }
 
 // OpenErrorWriter creates an error log over an arbitrary writer (e.g. a tee of
-// stderr and a console file). Reopen is a no-op for such logs.
+// stderr and a rotating console file). Reopen is a no-op here; the caller owns
+// the underlying writer's lifecycle and reopen.
 func OpenErrorWriter(w io.Writer, min Level) *ErrorLog {
 	return &ErrorLog{w: w, min: min}
 }
 
 // Reopen reopens the backing file for log rotation. No-op for std streams.
 func (l *ErrorLog) Reopen() error {
-	if l == nil || l.path == "" {
+	if l == nil {
 		return nil
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.closer != nil {
-		l.closer.Close()
+	if l.rf == nil || l.w == nil {
+		return nil
 	}
-	f, err := openLogFile(l.path)
-	if err != nil {
-		return err
-	}
-	l.w = f
-	l.closer = f
-	return nil
+	return l.rf.Reopen()
 }
 
 func (l *ErrorLog) Logf(lv Level, format string, args ...any) {
@@ -92,15 +94,24 @@ func (l *ErrorLog) Logf(lv Level, format string, args ...any) {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.w == nil {
+		return
+	}
 	fmt.Fprintf(l.w, "%s [%s] %s\n",
 		time.Now().Format("2006/01/02 15:04:05"), levelNames[lv], fmt.Sprintf(format, args...))
 }
 
 func (l *ErrorLog) Close() {
-	if l == nil || l.closer == nil {
+	if l == nil {
 		return
 	}
-	l.closer.Close()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closer != nil {
+		l.closer.Close()
+		l.closer = nil
+	}
+	l.w = nil
 }
 
 func openLogFile(path string) (*os.File, error) {

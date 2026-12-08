@@ -15,9 +15,11 @@ type accepted struct {
 	conn net.Conn
 	err  error
 }
+
 type queuedListener struct {
 	net.Listener
 	pending     chan accepted
+	handedOff   chan net.Conn // never closed; holds connections requeued across a view handoff
 	stop        chan struct{}
 	finished    chan struct{}
 	once        sync.Once
@@ -26,10 +28,17 @@ type queuedListener struct {
 }
 
 func queueListener(ln net.Listener, size int) *queuedListener {
-	q := &queuedListener{Listener: ln, pending: make(chan accepted, size), stop: make(chan struct{}), finished: make(chan struct{})}
+	q := &queuedListener{
+		Listener:  ln,
+		pending:   make(chan accepted, size),
+		handedOff: make(chan net.Conn, size+maxConcurrentSniffs),
+		stop:      make(chan struct{}),
+		finished:  make(chan struct{}),
+	}
 	go q.receive()
 	return q
 }
+
 func (q *queuedListener) receive() {
 	defer close(q.finished)
 	defer close(q.pending)
@@ -73,10 +82,53 @@ func (q *queuedListener) receive() {
 		}
 	}
 }
+
+// requeue returns an unconsumed connection (such as a pre-sniffed prefixConn
+// from a retiring dualProtoListener) back to the shared queue so the successor
+// view serves it seamlessly. handedOff is never closed to avoid send panics; if
+// the shared socket is already closing or the buffer is full, c is closed.
+func (q *queuedListener) requeue(c net.Conn) {
+	if c == nil {
+		return
+	}
+	select {
+	case <-q.stop:
+		_ = c.Close()
+		return
+	default:
+	}
+	select {
+	case <-q.stop:
+		_ = c.Close()
+	case q.handedOff <- c:
+		select {
+		case <-q.stop:
+			q.drainHandedOff()
+		default:
+		}
+	default:
+		_ = c.Close()
+	}
+}
+
+func (q *queuedListener) drainHandedOff() {
+	for {
+		select {
+		case c := <-q.handedOff:
+			if c != nil {
+				_ = c.Close()
+			}
+		default:
+			return
+		}
+	}
+}
+
 func (q *queuedListener) Accept() (net.Conn, error) { return q.accept(nil) }
 
-// accept waits for a queued connection. done, when non-nil, ends the wait for
-// one listenerView without closing the shared socket.
+// accept waits for a queued connection, prioritizing connections handed back
+// across a reload ahead of newly accepted raw connections. done, when non-nil,
+// ends the wait for one listenerView without closing the shared socket.
 func (q *queuedListener) accept(done <-chan struct{}) (net.Conn, error) {
 	select {
 	case <-q.stop:
@@ -90,6 +142,39 @@ func (q *queuedListener) accept(done <-chan struct{}) (net.Conn, error) {
 		return nil, net.ErrClosed
 	case <-done:
 		return nil, net.ErrClosed
+	case c := <-q.handedOff:
+		select {
+		case <-q.stop:
+			if c != nil {
+				_ = c.Close()
+			}
+			return nil, net.ErrClosed
+		case <-done:
+			q.requeue(c)
+			return nil, net.ErrClosed
+		default:
+		}
+		return c, nil
+	default:
+	}
+	select {
+	case <-q.stop:
+		return nil, net.ErrClosed
+	case <-done:
+		return nil, net.ErrClosed
+	case c := <-q.handedOff:
+		select {
+		case <-q.stop:
+			if c != nil {
+				_ = c.Close()
+			}
+			return nil, net.ErrClosed
+		case <-done:
+			q.requeue(c)
+			return nil, net.ErrClosed
+		default:
+		}
+		return c, nil
 	case a, ok := <-q.pending:
 		if !ok {
 			if q.terminalErr != nil {
@@ -103,6 +188,11 @@ func (q *queuedListener) accept(done <-chan struct{}) (net.Conn, error) {
 				a.conn.Close()
 			}
 			return nil, net.ErrClosed
+		case <-done:
+			if a.conn != nil && a.err == nil {
+				q.requeue(a.conn)
+				return nil, net.ErrClosed
+			}
 		default:
 		}
 		return a.conn, a.err
@@ -134,11 +224,13 @@ func (q *queuedListener) Close() error {
 		close(q.stop)
 		q.closeErr = q.Listener.Close()
 		<-q.finished
+		q.drainHandedOff()
 		for a := range q.pending {
 			if a.conn != nil {
 				a.conn.Close()
 			}
 		}
+		q.drainHandedOff()
 	})
 	return q.closeErr
 }
