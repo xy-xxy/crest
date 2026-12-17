@@ -1142,6 +1142,13 @@ func TestCrestDashTSubprocessBlackBox(t *testing.T) {
 		return stdout.String(), stderr.String(), err
 	}
 
+	// -v is a short command handled before config resolution and runServer.
+	versionStdout, versionStderr, versionErr := runDashT(rootTmp, "-v")
+	if versionErr != nil || versionStdout != "crest version: crest/"+version+"\n" || versionStderr != "" {
+		t.Fatalf("crest -v = stdout %q, stderr %q, err %v", versionStdout, versionStderr, versionErr)
+	}
+	assertOnlyEntries(exeDir, exeName)
+
 	// Hold an occupied port in parent process to verify child process does not bind.
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

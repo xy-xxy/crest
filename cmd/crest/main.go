@@ -27,7 +27,7 @@ import (
 	"crest/internal/server"
 )
 
-const version = "1.4.0"
+const version = "1.4.1"
 
 func main() {
 	if handled, err := dispatchServiceCommand(os.Args[1:], os.Stdout); handled {
@@ -111,6 +111,9 @@ func runServer(resolved string, autoFound bool, confErr error, lifecycle *servic
 			lifecycle.started(runErr)
 		}
 	}()
+
+	// 先于任何输出：启动它的终端 / 管道断开后，写 stderr 不能再杀掉进程
+	ignoreSIGPIPE()
 
 	// runtime logs go to <exe_dir>/log: success.log / error.log / console.log
 	opts, console, consoleFile, closeConsole := setupLogging()

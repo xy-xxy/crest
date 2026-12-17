@@ -2,6 +2,18 @@
 
 本项目遵循语义化版本。
 
+## v1.4.1 — 2026-12-17
+
+- 修复 Linux / Unix 下通过远程终端或运维 Agent 管道启动 crest 后，一旦父会话退出导致
+  `stdout` / `stderr` 管道读端关闭，后续执行 `crest -s reload`（在 `console.log`
+  写出 `crest: configuration reloaded` 后紧接着写 `stderr`）、输出配置警告或错误
+  日志、`access_log stdout` 以及标准库 `net/http` 输出 TLS 握手错误时，会触发 Go
+  运行时默认 `SIGPIPE` 直接终止服务进程（导致 `-s reload` 客户端收到 `EOF`）的问题。
+- 服务端运行模式（前台常驻与 systemd 服务）现已在启动最前端忽略 `SIGPIPE`：管道断开后
+  向 `stdout` / `stderr` 写入仅返回 `EPIPE` 并被安全忽略，`log/console.log` 与各业务
+  日志文件照常落盘，服务进程持续运行。`-v`、`-t`、`-s` 等短生命周期命令行子命令仍保持
+  原有的管道退出行为。
+
 ## v1.4.0 — 2026-12-08
 
 - Windows 上双击 `crest.exe`（或它的快捷方式）现在会转入后台运行：窗口先显示

@@ -4,6 +4,21 @@ A drop-in nginx alternative written in Go: single binary, zero runtime
 dependencies, natively compatible with `nginx.conf`, plus a cleaner YAML config
 format and a built-in browser admin console.
 
+## v1.4.1 — 2026-12-17
+
+- Fixed an abrupt server exit (`SIGPIPE`) on Linux / Unix when crest was launched
+  with `stdout` or `stderr` attached to a pipe (for example, from a remote SSH
+  command, an ops agent, or a restarted `journald` stream) whose reader later
+  closed: writing `crest: configuration reloaded` on `crest -s reload`, config
+  warnings, `error_log` console lines, `access_log stdout`, or Go `net/http` TLS
+  handshake errors to broken fd 1/2 terminated the server process immediately
+  (surfacing as `EOF` to the `-s reload` client).
+- Server runs (foreground and systemd service mode) now ignore `SIGPIPE` before
+  any output is written, so broken `stdout` / `stderr` writes fail harmlessly
+  with `EPIPE` while `log/console.log` and file logs continue recording. Short
+  CLI invocations (`-v`, `-t`, `-s`) keep the standard command-line pipe
+  behavior.
+
 ## v1.4.0 — 2026-12-08
 
 - On Windows, double-clicking `crest.exe` (or a shortcut to it) now runs crest in
