@@ -2,6 +2,24 @@
 
 本项目遵循语义化版本。
 
+## v1.4.2 — 2026-12-17
+
+- 消除 `log/console.log` 重复双写与轮转后旧备份残留写入：当外部守护进程（如配置了
+  `StandardError=append:...` 的 systemd 服务、运维 Agent 或命令行重定向）已将
+  crest 的 `stderr` 指向 `<程序目录>/log/console.log` 时，启动时通过 `os.SameFile`
+  自动跳过向 `os.Stderr` 的重复输出，确保每条控制台日志仅写入一次，且在 `console.log`
+  按大小轮转重命名后不再经旧句柄向历史备份文件追加日志。
+- 统一接管 Go 标准库 HTTP / 反向代理内部错误日志：业务监听 `http.Server`（如异常
+  TLS 握手 `http: TLS handshake error`、HTTP/2 帧错误与 handler panic）、反向代理
+  `httputil.ReverseProxy`（如响应头已发出后的 SSE / 大文件流式传输中途断流报错）现已
+  按 `error` 级别统一写入配置的 `error_log`（受级别过滤、内置按大小轮转与 `-s reopen`
+  管辖，配置独立 `error_log` 文件时不再向裸 `stderr` 泄漏）；管理控制通道
+  `http.Server` 的内部错误同样统一收口至 `console`。
+- 注意：未显式配置 `error_log` 时，上述 TLS 握手失败与流式代理中断错误现在会一并记录到
+  `log/console.log`（此前在 Windows 无窗后台、系统服务或 `stderr` 重定向至 `/dev/null`
+  时会直接丢失；公网 HTTPS 端口被扫描时 `console.log` 中的握手错误记录会相应增多，可通
+  过 `error_log` 调整路径或级别）。
+
 ## v1.4.1 — 2026-12-17
 
 - 修复 Linux / Unix 下通过远程终端或运维 Agent 管道启动 crest 后，一旦父会话退出导致

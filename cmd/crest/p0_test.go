@@ -1078,11 +1078,9 @@ http:
 	}
 }
 
-// TestCrestDashTSubprocessBlackBox compiles a real crest executable in
-// t.TempDir() and runs "crest -t" as a child process to verify main() exits
-// before setupLogging() / startControl(), producing no log/ directory next to
-// the executable (or in cwd), no .ctl file, and no cache/log directories.
-func TestCrestDashTSubprocessBlackBox(t *testing.T) {
+// buildCrestExe compiles the current package with the test toolchain.
+func buildCrestExe(t *testing.T, exeDir string) string {
+	t.Helper()
 	goBin := filepath.Join(runtime.GOROOT(), "bin", "go")
 	if runtime.GOOS == "windows" {
 		goBin += ".exe"
@@ -1091,8 +1089,6 @@ func TestCrestDashTSubprocessBlackBox(t *testing.T) {
 		goBin = "go"
 	}
 
-	rootTmp := t.TempDir()
-	exeDir := filepath.Join(rootTmp, "bin")
 	if err := os.MkdirAll(exeDir, 0755); err != nil {
 		t.Fatal(err)
 	}
@@ -1106,6 +1102,19 @@ func TestCrestDashTSubprocessBlackBox(t *testing.T) {
 	if out, err := buildCmd.CombinedOutput(); err != nil {
 		t.Fatalf("go build crest failed: %v\n%s", err, out)
 	}
+
+	return exePath
+}
+
+// TestCrestDashTSubprocessBlackBox compiles a real crest executable in
+// t.TempDir() and runs "crest -t" as a child process to verify main() exits
+// before setupLogging() / startControl(), producing no log/ directory next to
+// the executable (or in cwd), no .ctl file, and no cache/log directories.
+func TestCrestDashTSubprocessBlackBox(t *testing.T) {
+	rootTmp := t.TempDir()
+	exeDir := filepath.Join(rootTmp, "bin")
+	exePath := buildCrestExe(t, exeDir)
+	exeName := filepath.Base(exePath)
 
 	assertOnlyEntries := func(dir string, want ...string) {
 		t.Helper()
@@ -1418,7 +1427,7 @@ func TestConsoleLogDeferredRotationUntilSetOptions(t *testing.T) {
 		}
 	}
 
-	_, _, consoleFile, closeConsole := setupLoggingIn(logDir)
+	_, _, consoleFile, closeConsole := setupLoggingIn(logDir, os.Stderr)
 	if consoleFile == nil {
 		t.Fatal("setupLoggingIn returned nil consoleFile")
 	}

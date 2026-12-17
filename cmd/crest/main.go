@@ -27,7 +27,7 @@ import (
 	"crest/internal/server"
 )
 
-const version = "1.4.1"
+const version = "1.4.2"
 
 func main() {
 	if handled, err := dispatchServiceCommand(os.Args[1:], os.Stdout); handled {
@@ -238,30 +238,50 @@ func (w *lockedMultiWriter) Write(p []byte) (int, error) {
 }
 
 // setupLogging prepares the <exe_dir>/log directory and returns server
-// Options plus a console writer that tees stderr into a rotatable log/console.log.
+// Options plus a console writer that tees stderr into a rotatable log/console.log
+// (or writes console.log alone when stderr already is that file).
 func setupLogging() (server.Options, io.Writer, *logging.RotatingFile, func()) {
 	logDir := "log"
 	if exe, err := os.Executable(); err == nil {
 		logDir = filepath.Join(filepath.Dir(exe), "log")
 	}
-	return setupLoggingIn(logDir)
+	return setupLoggingIn(logDir, os.Stderr)
 }
 
-func setupLoggingIn(logDir string) (server.Options, io.Writer, *logging.RotatingFile, func()) {
+func setupLoggingIn(logDir string, stderr *os.File) (server.Options, io.Writer, *logging.RotatingFile, func()) {
 	if err := os.MkdirAll(logDir, 0755); err != nil {
-		fmt.Fprintf(os.Stderr, "crest: [warn] cannot create log dir %s: %v\n", logDir, err)
-		return server.Options{}, os.Stderr, nil, func() {}
+		fmt.Fprintf(stderr, "crest: [warn] cannot create log dir %s: %v\n", logDir, err)
+		return server.Options{}, stderr, nil, func() {}
 	}
+	consolePath := filepath.Join(logDir, "console.log")
 	// Start with rotation disabled so early lines before loadConfig never
 	// rotate or prune existing backups against DefaultRotateOptions when the
 	// config specifies log_rotate off or larger thresholds.
-	rf, err := logging.OpenRotatingFile(filepath.Join(logDir, "console.log"), logging.RotateOptions{})
+	rf, err := logging.OpenRotatingFile(consolePath, logging.RotateOptions{})
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "crest: [warn] cannot open console.log: %v\n", err)
-		return server.Options{LogDir: logDir}, os.Stderr, nil, func() {}
+		fmt.Fprintf(stderr, "crest: [warn] cannot open console.log: %v\n", err)
+		return server.Options{LogDir: logDir}, stderr, nil, func() {}
 	}
-	console := &lockedMultiWriter{ws: []io.Writer{rf, os.Stderr}}
+	console := &lockedMultiWriter{ws: []io.Writer{rf}}
+	// systemd (StandardError=append:…/log/console.log) or a supervising agent
+	// may have pointed stderr at console.log itself. Teeing would then write
+	// every line twice, and after a rotation the stderr copy would keep growing
+	// the renamed backup, whose inode that descriptor still holds.
+	if !refersTo(stderr, consolePath) {
+		console.ws = append(console.ws, stderr)
+	}
 	return server.Options{LogDir: logDir, Console: console}, console, rf, func() { rf.Close() }
+}
+
+// refersTo reports whether the open file f is the file currently at path. Any
+// failure to tell (e.g. a detached process without a stderr) counts as no.
+func refersTo(f *os.File, path string) bool {
+	fi, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	pi, err := os.Stat(path)
+	return err == nil && os.SameFile(fi, pi)
 }
 
 // runner owns the live server instance so reloads can swap it atomically.
@@ -451,7 +471,10 @@ func startControl(ru *runner, confPath string, ui *config.UIConfig) (cleanup fun
 	}
 	mux := newControlMux(ru, token, auth)
 
-	srv := &http.Server{Handler: withIPAllowlist(mux, allow)}
+	srv := &http.Server{
+		Handler:  withIPAllowlist(mux, allow),
+		ErrorLog: logging.OpenErrorWriter(ru.console, logging.LevelError).StdLogger(logging.LevelError),
+	}
 	go srv.Serve(ln)
 	url := "http://" + reachable + "/ui?token=" + token
 	fmt.Fprintf(ru.console, "crest: 管理页面 %s\n", url)

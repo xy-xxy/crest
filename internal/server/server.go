@@ -1313,7 +1313,7 @@ func (i *Instance) StartReplacing(old *Instance) (<-chan error, error) {
 		}
 	}
 	for _, a := range i.Addrs {
-		a.http = &http.Server{Addr: a.Addr, Handler: a, TLSConfig: a.tlsConf}
+		a.http = &http.Server{Addr: a.Addr, Handler: a, TLSConfig: a.tlsConf, ErrorLog: i.errLog.StdLogger(logging.LevelError)}
 		a.view = i.sockets[httpKey(a)].ln.view()
 		if a.plainGroup != nil && a.sslGroup != nil {
 			a.dual = newDualProtoListener(a.view, a.tlsConf)

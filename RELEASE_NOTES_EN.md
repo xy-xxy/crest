@@ -4,6 +4,27 @@ A drop-in nginx alternative written in Go: single binary, zero runtime
 dependencies, natively compatible with `nginx.conf`, plus a cleaner YAML config
 format and a built-in browser admin console.
 
+## v1.4.2 — 2026-12-17
+
+- Deduplicated `log/console.log` output when `stderr` already targets that file
+  (for example, under `StandardError=append:...` in systemd, an ops agent, or
+  shell redirection): startup checks `os.SameFile` and omits the redundant
+  `os.Stderr` leg of the console tee, preventing doubled log lines and stopping
+  post-rotation writes from appending to the renamed backup file through the
+  inherited `stderr` descriptor.
+- Routed Go standard-library HTTP and reverse-proxy error logs through crest's
+  `error_log`: listener `http.Server` errors (such as `http: TLS handshake error`,
+  HTTP/2 framing errors, and handler panics) and `httputil.ReverseProxy` mid-stream
+  abort errors now log at `error` level through the configured `error_log` (honoring
+  level filtering, built-in size rotation, and `crest -s reopen`, without leaking
+  to raw `stderr` when `error_log` points to a file). Control-channel `http.Server`
+  errors likewise route through `console`.
+- Note: when `error_log` is unset, TLS handshake and mid-stream proxy errors are
+  now recorded in `log/console.log` instead of being lost when `stderr` is
+  detached or discarded; internet-facing HTTPS ports subject to scanners may see
+  more handshake lines there unless `error_log` sets a separate path or `crit`
+  threshold.
+
 ## v1.4.1 — 2026-12-17
 
 - Fixed an abrupt server exit (`SIGPIPE`) on Linux / Unix when crest was launched

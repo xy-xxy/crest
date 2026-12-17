@@ -4,93 +4,16 @@ package main
 
 import (
 	"bytes"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
-	"crypto/x509"
-	"crypto/x509/pkix"
-	"encoding/pem"
 	"fmt"
-	"math/big"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
 )
-
-// buildCrestExe 把当前源码编译成真实的 crest 可执行文件。信号处置只有在独立
-// 进程里才测得准（测试进程自己的 fd 1/2 不能拿来做实验），所以不走进程内的
-// runServer。
-func buildCrestExe(t *testing.T, dir string) string {
-	t.Helper()
-	goBin := filepath.Join(runtime.GOROOT(), "bin", "go")
-	if _, err := os.Stat(goBin); err != nil {
-		goBin = "go"
-	}
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		t.Fatal(err)
-	}
-	exe := filepath.Join(dir, "crest")
-	if out, err := exec.Command(goBin, "build", "-o", exe, ".").CombinedOutput(); err != nil {
-		t.Fatalf("go build crest failed: %v\n%s", err, out)
-	}
-	return exe
-}
-
-func writeTestCertificate(t *testing.T, dir string) (certPath, keyPath string) {
-	t.Helper()
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	tmpl := x509.Certificate{
-		SerialNumber: big.NewInt(1),
-		Subject:      pkix.Name{CommonName: "localhost"},
-		DNSNames:     []string{"localhost"},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(time.Hour),
-		KeyUsage:     x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-	}
-	der, err := x509.CreateCertificate(rand.Reader, &tmpl, &tmpl, &key.PublicKey, key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	certPath = filepath.Join(dir, "test.crt")
-	keyPath = filepath.Join(dir, "test.key")
-	certFile, err := os.Create(certPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := pem.Encode(certFile, &pem.Block{Type: "CERTIFICATE", Bytes: der}); err != nil {
-		certFile.Close()
-		t.Fatal(err)
-	}
-	if err := certFile.Close(); err != nil {
-		t.Fatal(err)
-	}
-	keyDER, err := x509.MarshalECPrivateKey(key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	keyFile, err := os.Create(keyPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := pem.Encode(keyFile, &pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}); err != nil {
-		keyFile.Close()
-		t.Fatal(err)
-	}
-	if err := keyFile.Close(); err != nil {
-		t.Fatal(err)
-	}
-	return certPath, keyPath
-}
 
 // 回归：线上两台 Linux 机器（crest/1.3.0）执行 -s reload 后，console.log 落下
 // "crest: configuration reloaded" 进程随即消失，客户端只得到
@@ -247,17 +170,31 @@ http:
 	get("before the pipe closes", siteAddr, "/", 200, "home")
 	get("before the pipe closes", siteAddr, "/download/pkg.txt", 200, "home") // 尚无该 location：try_files 回落到首页
 
-	// Confirm the malformed handshake reaches net/http's standard logger. Its
-	// destination is os.Stderr, rather than crest's ErrorLog/console writer.
+	// net/http reports a malformed handshake through http.Server.ErrorLog, which
+	// feeds crest's error_log. That is unset here, so the line goes to the
+	// console tee: both stderr and console.log, in error_log format.
+	const tlsError = " [error] http: TLS handshake error from "
+	waitTLSErrors := func(stage string, want int) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for strings.Count(console(), tlsError) < want && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if n := strings.Count(console(), tlsError); n != want {
+			alive(stage)
+			t.Fatalf("%s: console.log has %d TLS handshake errors, want %d:\n%s", stage, n, want, console())
+		}
+	}
 	malformedTLS("with pipe open")
 	pr.SetReadDeadline(time.Now().Add(5 * time.Second))
-	for !strings.Contains(started.String(), "http: TLS handshake error") {
+	for !strings.Contains(started.String(), tlsError) {
 		n, err := pr.Read(buf)
 		started.Write(buf[:n])
 		if err != nil {
 			t.Fatalf("net/http did not report malformed TLS handshake: %v\noutput so far:\n%s", err, started.String())
 		}
 	}
+	waitTLSErrors("with pipe open", 1)
 	alive("after malformed TLS handshake with pipe open")
 
 	// 远程会话结束：管道失去读端。此后子进程写 fd 1 / fd 2 一律 EPIPE。
@@ -266,10 +203,10 @@ http:
 	}
 	alive("after the pipe closed")
 
-	// net/http's ServeTLS uses its default ErrorLog, which writes directly to
-	// os.Stderr. A malformed handshake after the pipe reader is gone exercises
-	// that path independently of crest's ErrorLog/console tee.
+	// 管道断开后 stderr 那一路是 EPIPE，这次握手失败仍要落进 console.log，
+	// 进程也不能因此退出。
 	malformedTLS("with pipe closed")
+	waitTLSErrors("with pipe closed", 2)
 	alive("after malformed TLS handshake")
 	get("HTTP after malformed TLS", siteAddr, "/", 200, "home")
 

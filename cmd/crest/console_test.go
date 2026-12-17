@@ -5,11 +5,13 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -128,5 +130,151 @@ func TestReloadEndpointRespondsWhenStderrIsBroken(t *testing.T) {
 	}
 	if n := broken.writes.Load(); n < 3 {
 		t.Fatalf("stderr sink saw %d writes; the scenario did not exercise it", n)
+	}
+}
+
+// stderr 已经就是 log/console.log 时（systemd append:、运维 Agent 重定向），
+// console 只写文件一路；指向别处时仍然两路都写；stderr 不可用时照常写文件。
+func TestSetupLoggingStderrTarget(t *testing.T) {
+	const line = "crest: configuration reloaded\n"
+	openAppend := func(t *testing.T, path string) *os.File {
+		t.Helper()
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { f.Close() })
+		return f
+	}
+	for _, tc := range []struct {
+		name       string
+		stderr     func(t *testing.T, logDir string) *os.File
+		wantStderr string // stderr.log 的内容
+	}{
+		{"stderr is console.log", func(t *testing.T, logDir string) *os.File {
+			return openAppend(t, filepath.Join(logDir, "console.log"))
+		}, ""},
+		{"stderr is a hard link to console.log", func(t *testing.T, logDir string) *os.File {
+			// 不同路径也可能指向同一个文件，直接比较文件名会漏掉这种情况。
+			alias := filepath.Join(logDir, "stderr.log")
+			if err := os.WriteFile(alias, nil, 0644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Link(alias, filepath.Join(logDir, "console.log")); err != nil {
+				t.Fatal(err)
+			}
+			return openAppend(t, alias)
+		}, line},
+		{"stderr is another file", func(t *testing.T, logDir string) *os.File {
+			return openAppend(t, filepath.Join(logDir, "stderr.log"))
+		}, line},
+		{"stderr is closed", func(t *testing.T, logDir string) *os.File {
+			f := openAppend(t, filepath.Join(logDir, "stderr.log"))
+			f.Close()
+			return f
+		}, ""},
+		{"no stderr", func(*testing.T, string) *os.File { return nil }, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logDir := t.TempDir()
+			opts, console, rf, closeConsole := setupLoggingIn(logDir, tc.stderr(t, logDir))
+			defer closeConsole()
+			if rf == nil || opts.Console != console || opts.LogDir != logDir {
+				t.Fatalf("setupLoggingIn = %+v, console %v, file %v", opts, console, rf)
+			}
+			if _, err := io.WriteString(console, line); err != nil {
+				t.Fatal(err)
+			}
+			if b, err := os.ReadFile(filepath.Join(logDir, "console.log")); err != nil || string(b) != line {
+				t.Fatalf("console.log = %q, %v; want the line exactly once", b, err)
+			}
+			if b, _ := os.ReadFile(filepath.Join(logDir, "stderr.log")); string(b) != tc.wantStderr {
+				t.Fatalf("stderr.log = %q, want %q", b, tc.wantStderr)
+			}
+		})
+	}
+}
+
+func TestSetupLoggingStderrPipe(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	dir := t.TempDir()
+	_, console, _, closeConsole := setupLoggingIn(dir, w)
+	defer closeConsole()
+	const line = "crest: configuration reloaded\n"
+	_, err = io.WriteString(console, line)
+	w.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b, err := io.ReadAll(r); err != nil || string(b) != line {
+		t.Fatalf("stderr pipe = %q, %v; want the line exactly once", b, err)
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, "console.log")); err != nil || string(b) != line {
+		t.Fatalf("console.log = %q, %v; want the line exactly once", b, err)
+	}
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// 控制通道自己的 http.Server 出错（这里用 handler panic 触发）要进 console，
+// 不能经标准库默认 logger 直写 stderr。
+func TestControlChannelErrorsGoToConsole(t *testing.T) {
+	std, console := &syncBuffer{}, &syncBuffer{}
+	prev := log.Writer()
+	log.SetOutput(std) // ErrorLog 为 nil 时 net/http 写到这里
+	defer log.SetOutput(prev)
+
+	dir := t.TempDir()
+	conf := filepath.Join(dir, "crest.yml")
+	stderr := openLog(t, filepath.Join(dir, "stderr.log"))
+	defer stderr.Close()
+	_, tee, _, closeConsole := setupLoggingIn(dir, stderr)
+	defer closeConsole()
+	// 没有 inst：/status 会 panic。保留一份完整输出，与实际落盘内容对照。
+	ru := &runner{confPath: conf, console: io.MultiWriter(tee, console)}
+	stop, err := startControl(ru, conf, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	if err := sendSignal("status", conf); err == nil {
+		t.Fatal("status succeeded without an instance; the scenario did not exercise a panic")
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for !strings.Contains(console.String(), "[error] http: panic serving ") {
+		if time.Now().After(deadline) {
+			t.Fatalf("console lacks the control channel error:\n%s\nstd logger:\n%s", console.String(), std.String())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !strings.Contains(console.String(), "\ngoroutine ") {
+		t.Fatalf("the panic's stack trace was lost:\n%s", console.String())
+	}
+	for _, name := range []string{"console.log", "stderr.log"} {
+		if b, err := os.ReadFile(filepath.Join(dir, name)); err != nil || string(b) != console.String() {
+			t.Fatalf("%s = %q, %v; want exactly the console output %q", name, b, err, console.String())
+		}
+	}
+	if s := std.String(); s != "" {
+		t.Fatalf("control channel error bypassed the console:\n%s", s)
 	}
 }

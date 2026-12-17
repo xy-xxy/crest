@@ -3,8 +3,10 @@ package logging
 import (
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 )
@@ -99,6 +101,33 @@ func (l *ErrorLog) Logf(lv Level, format string, args ...any) {
 	}
 	fmt.Fprintf(l.w, "%s [%s] %s\n",
 		time.Now().Format("2006/01/02 15:04:05"), levelNames[lv], fmt.Sprintf(format, args...))
+}
+
+// StdLogger adapts l for stdlib components that take a *log.Logger, such as
+// http.Server.ErrorLog and httputil.ReverseProxy.ErrorLog. Left nil, those
+// fields fall back to the bare os.Stderr, bypassing the configured error_log
+// with its level filter and rotation. Each message becomes one Logf call at
+// level lv. The result is never nil: a nil l yields a logger that discards.
+func (l *ErrorLog) StdLogger(lv Level) *log.Logger {
+	if l == nil {
+		return log.New(io.Discard, "", 0)
+	}
+	// flag 0: Logf already prefixes the timestamp.
+	return log.New(&stdLogWriter{l: l, lv: lv}, "", 0)
+}
+
+// stdLogWriter receives one Write per log.Logger message.
+type stdLogWriter struct {
+	l  *ErrorLog
+	lv Level
+}
+
+func (w *stdLogWriter) Write(p []byte) (int, error) {
+	// Logf ends the entry itself; newlines inside the message (the stack trace
+	// of "http: panic serving") stay. The message may quote client input, so it
+	// must never be used as the format string.
+	w.l.Logf(w.lv, "%s", strings.TrimRight(string(p), "\r\n"))
+	return len(p), nil
 }
 
 func (l *ErrorLog) Close() {

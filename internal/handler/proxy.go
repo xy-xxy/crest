@@ -253,6 +253,9 @@ func NewProxy(rawURL string, opts ProxyOptions, pools map[string]upstream.Pool, 
 		Director:       director,
 		Transport:      transport,
 		ModifyResponse: modifyResponse,
+		// failures after the response header is sent (e.g. the upstream drops a
+		// stream midway) never reach ErrorHandler, only this logger
+		ErrorLog: errlog.StdLogger(logging.LevelError),
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			errlog.Logf(logging.LevelError, "proxy error for %s %s: %v", r.Method, r.URL.Path, err)
 			// marks the 502 as crest-generated so error_page may intercept it
