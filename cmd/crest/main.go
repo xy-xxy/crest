@@ -413,6 +413,11 @@ func (ru *runner) requestStop() {
 	ru.stopOnce.Do(func() { close(ru.quit) })
 }
 
+// controlShutdownTimeout bounds how long exiting waits for control requests to
+// finish their replies. Together with runServer's 10s instance shutdown it must
+// stay below the service managers' 15s stop limit.
+const controlShutdownTimeout = 2 * time.Second
+
 // startControl serves the admin console and reload/stop/status on a loopback
 // port — inside the same crest process as the proxy itself. The address and
 // an access token live in <conf>.ctl, which "crest -s <cmd> -c <conf>" reads.
@@ -482,7 +487,12 @@ func startControl(ru *runner, confPath string, ui *config.UIConfig) (cleanup fun
 		openBrowser(url)
 	}
 	return func() {
-		srv.Close()
+		// 触发退出的 /stop 可能还没把响应发完，直接 Close 会让客户端收到 EOF
+		ctx, cancel := context.WithTimeout(context.Background(), controlShutdownTimeout)
+		defer cancel()
+		if err := srv.Shutdown(ctx); err != nil {
+			_ = srv.Close()
+		}
 		os.Remove(ctlPath)
 	}, nil
 }
@@ -510,6 +520,8 @@ func newControlMux(ru *runner, token string, auth func(http.HandlerFunc) http.Ha
 		io.WriteString(w, "logs reopened\n")
 	}))
 	mux.HandleFunc("/stop", auth(func(w http.ResponseWriter, r *http.Request) {
+		// 进程即将退出，响应发完就关闭连接，不留 keep-alive
+		w.Header().Set("Connection", "close")
 		io.WriteString(w, "stopping\n")
 		ru.requestStop()
 	}))

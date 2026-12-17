@@ -24,6 +24,12 @@ format and a built-in browser admin console.
   detached or discarded; internet-facing HTTPS ports subject to scanners may see
   more handshake lines there unless `error_log` sets a separate path or `crit`
   threshold.
+- Fixed a race that made `crest -s stop` (the control channel's `/stop`)
+  occasionally report `EOF`: when an idle server shut down quickly, the control
+  connection could be force-closed before the `/stop` response had been sent, so
+  the client failed even though the server had stopped normally. Shutdown now lets
+  in-flight control requests finish their responses before disconnecting them,
+  waiting up to 2 seconds before it forces the connections closed.
 
 ## v1.4.1 — 2026-12-17
 
