@@ -492,6 +492,7 @@ http:
   proxy_buffering: true         # 缓冲后端响应（默认开）；关掉则直通不缓冲
   proxy_buffers: {count: 8, size: 32k}   # 每个响应的内存预算，超出转存临时文件
   proxy_max_temp_file_size: 1g  # 临时文件上限；0 表示只用内存、不落盘
+  proxy_intercept_errors: false # 默认原样透传后端的 4xx/5xx；true 则换成 error_pages 或内置错误页
   limit_rate: 0                 # 响应带宽限速（0=不限）
   autoindex: false
   server_tokens: false          # Server 头不带版本号
@@ -515,7 +516,7 @@ http:
       index: [index.html, index.htm]
       ssl_certificate: certs/example.crt
       ssl_certificate_key: certs/example.key
-      error_pages:
+      error_pages:              # 可选；没配的状态码使用内置 Crest 错误页
         - {codes: [500, 502, 503, 504], uri: /50x.html}
       add_headers:
         - {name: X-Frame-Options, value: SAMEORIGIN, always: true}
@@ -626,7 +627,7 @@ stream:
       <tr><td>ssl_protocols</td><td>允许的 TLS 版本（缺省最低 TLSv1.2）</td><td>[TLSv1.2, TLSv1.3]</td></tr>
       <tr><td>server_tokens</td><td>Server 响应头：true 带版本 / false 仅 crest</td><td>server_tokens: false</td></tr>
       <tr><td>block_actuator</td><td>覆盖此站点的内置 actuator 拦截开关；不写则继承 http；不影响手写的拒绝规则</td><td>block_actuator: false</td></tr>
-      <tr><td>error_pages</td><td>自定义错误页（仅拦截 crest 自身错误，上游错误透传）</td><td>[{codes: [502,503], uri: /50x.html}]</td></tr>
+      <tr><td>error_pages</td><td>自定义错误页，保持原状态码。未配置的状态码，或页面文件不存在时，使用内置 Crest 错误页。只替换 crest 自身产生的错误；后端返回的错误默认透传，要一并替换请开启 proxy_intercept_errors。return 带正文时原样输出</td><td>[{codes: [502,503], uri: /50x.html}]</td></tr>
       <tr><td>rewrites</td><td>server 级重写，location 匹配前执行</td><td>见 location</td></tr>
       <tr><td>locations</td><td>路由规则列表</td><td></td></tr></table></details>
 
@@ -665,6 +666,7 @@ stream:
       <tr><td>proxy_buffering</td><td>缓冲后端响应，慢客户端不再占住后端连接（默认开，同 nginx）。SSE/流式响应不受影响：有数据即转发，不等缓冲区填满</td><td>proxy_buffering: false</td></tr>
       <tr><td>proxy_buffers</td><td>单个响应的内存预算 = count × size，超出部分异步转存临时文件</td><td>{count: 4, size: 256k}</td></tr>
       <tr><td>proxy_max_temp_file_size</td><td>临时文件上限；0 = 不落盘（超出内存即退化为直通背压）</td><td>1g</td></tr>
+      <tr><td>proxy_intercept_errors</td><td>后端返回 4xx/5xx 时，是否丢弃其响应，改用 error_pages 或内置错误页。默认 false，原样透传后端的状态码、响应头和正文；JSON 接口请保持关闭</td><td>proxy_intercept_errors: true</td></tr>
       <tr><td>gzip</td><td>同 http 层，可局部覆盖</td><td>{enabled: false}</td></tr></table></details>
 
       <details><summary>upstreams（负载均衡）</summary>

@@ -550,7 +550,8 @@ func (i *Instance) buildVHost(sv *config.Server, pools map[string]upstream.Pool)
 	if !hasPlainRoot {
 		// nginx serves unmatched requests from the server context
 		st := &handler.Static{Root: root, Prefix: "/", Index: index, Autoindex: boolOr(sv.Autoindex, i.cfg.HTTP.Autoindex), GzipStatic: boolOr(sv.GzipStatic, i.cfg.HTTP.GzipStatic), ErrLog: i.errLog}
-		var hd http.Handler = handler.WrapGzip(st, resolveGzip(i.cfg.HTTP.Gzip, sv.Gzip, config.GzipSettings{}))
+		hd := wrapErrorOrigin(st, false, false)
+		hd = handler.WrapGzip(hd, resolveGzip(i.cfg.HTTP.Gzip, sv.Gzip, config.GzipSettings{}))
 		hd = wrapAddHeaders(hd, pickHeaders(i.cfg.HTTP.AddHeaders, sv.AddHeaders, nil))
 		hd = wrapExpires(hd, resolveExpires(i.cfg.HTTP.Expires, sv.Expires, nil))
 		if rate, after := resolveRate(i.cfg.HTTP, sv, nil); rate > 0 {
@@ -632,7 +633,7 @@ func (i *Instance) buildRoute(loc *config.Location, sv *config.Server, pools map
 	if err != nil {
 		return nil, fmt.Errorf("location %q (line %d): %w", loc.Pattern, loc.Line, err)
 	}
-	rt := &route{pattern: loc.Pattern, modifier: loc.Modifier, static: st, isProxy: loc.ProxyPass != ""}
+	rt := &route{pattern: loc.Pattern, modifier: loc.Modifier, static: st}
 	rt.rewrites, err = compileRewrites(loc.Rewrites)
 	if err != nil {
 		return nil, fmt.Errorf("location %q: %w", loc.Pattern, err)
@@ -671,6 +672,9 @@ func (i *Instance) buildRoute(loc *config.Location, sv *config.Server, pools map
 			hd = handler.WrapCache(hd, c, convertValids(valids))
 		}
 	}
+	// return wins over proxy_pass in buildHandler
+	hd = wrapErrorOrigin(hd, loc.ProxyPass != "" && loc.ReturnCode == 0,
+		boolOr(loc.ProxyInterceptErrors, sv.ProxyInterceptErrors, i.cfg.HTTP.ProxyInterceptErrors))
 	hd = handler.WrapGzip(hd, resolveGzip(i.cfg.HTTP.Gzip, sv.Gzip, loc.Gzip))
 	hd = wrapAddHeaders(hd, pickHeaders(i.cfg.HTTP.AddHeaders, sv.AddHeaders, loc.AddHeaders))
 	hd = wrapExpires(hd, resolveExpires(i.cfg.HTTP.Expires, sv.Expires, loc.Expires))
@@ -1088,15 +1092,13 @@ func (a *AddrServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case protectActuator && blockActuator(rw, r):
 		// Keep denied requests in the normal statistics and access-log path.
 	case v == nil:
-		http.NotFound(rw, r)
-	case len(v.errorPages) > 0:
+		writeErrorPage(rw, r, http.StatusNotFound, rw.serverHeader)
+	default:
 		ew := &errorPageWriter{ResponseWriter: rw, pages: v.errorPages}
 		a.dispatch(v, ew, r)
 		if code := ew.intercepted; code != 0 {
 			a.serveErrorPage(v, rw, r, code)
 		}
-	default:
-		a.dispatch(v, rw, r)
 	}
 
 	status := rw.status
@@ -1165,9 +1167,6 @@ func (a *AddrServer) dispatch(v *vhost, w http.ResponseWriter, r *http.Request) 
 			http.NotFound(w, r)
 			return
 		}
-		if ew, ok := w.(*errorPageWriter); ok {
-			ew.proxyRoute = rt.isProxy
-		}
 		switch applyRewrites(rt.rewrites, w, r) {
 		case rwDone:
 			return
@@ -1207,23 +1206,54 @@ func (a *AddrServer) dispatch(v *vhost, w http.ResponseWriter, r *http.Request) 
 	http.Error(w, "500 Internal Server Error", http.StatusInternalServerError)
 }
 
-// serveErrorPage internally redirects an intercepted error to its
-// error_page URI, forcing the original status code onto the response.
+// serveErrorPage answers an intercepted error: with its error_page if one is
+// configured and can be served, otherwise with the built-in page. The status
+// stays the original one either way.
 func (a *AddrServer) serveErrorPage(v *vhost, w http.ResponseWriter, r *http.Request, code int) {
 	uri := v.errorPages[code]
+	if uri == "" {
+		writeErrorPage(w, r, code, v.serverHeader)
+		return
+	}
+	// nginx builds the error page as a fresh response: the replaced one's
+	// Content-Type would make an HTML page render as source.
+	h := w.Header()
+	staged := h.Clone()
+	clearForErrorPage(h, code)
+
 	r2 := r.Clone(r.Context())
 	r2.URL.Path = uri
 	r2.URL.RawQuery = ""
 	r2.RequestURI = uri
+	if r2.Method != http.MethodHead {
+		// like nginx; a failed POST would otherwise get a 405 from a static page
+		r2.Method = http.MethodGet
+		r2.Body, r2.ContentLength, r2.TransferEncoding = http.NoBody, 0, nil
+	}
+	// These were about the original URI. Applied to the page they would turn it
+	// into a bodyless 304 or a fragment.
+	for _, k := range []string{"If-Match", "If-None-Match", "If-Modified-Since", "If-Unmodified-Since", "If-Range", "Range"} {
+		r2.Header.Del(k)
+	}
 	if v.blockActuator && blockActuator(w, r2) {
 		return
 	}
-	sw := &statusOverrideWriter{ResponseWriter: w, code: code}
 	if rt := v.locs.match(uri); rt != nil {
-		rt.handler.ServeHTTP(sw, r2)
-		return
+		ew := &errorPageWriter{ResponseWriter: &statusOverrideWriter{ResponseWriter: w, code: code}}
+		rt.handler.ServeHTTP(ew, r2)
+		if ew.intercepted == 0 {
+			return
+		}
 	}
-	http.Error(w, fmt.Sprintf("%d %s", code, http.StatusText(code)), code)
+	// The page is missing or failed itself. Answer as if none were configured,
+	// without trying its status's error_page: that could loop.
+	for k := range h {
+		delete(h, k)
+	}
+	for k, vv := range staged {
+		h[k] = vv
+	}
+	writeErrorPage(w, r, code, v.serverHeader)
 }
 
 // Start binds all listeners and serves. A bind failure leaves nothing bound

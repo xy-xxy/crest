@@ -52,28 +52,29 @@ type yamlErrorLog struct {
 
 // yamlCommon holds directives valid at http, server and location scope.
 type yamlCommon struct {
-	Root                string       `yaml:"root"`
-	Index               []string     `yaml:"index"`
-	Gzip                *yamlGzip    `yaml:"gzip"`
-	AddHeaders          []yamlHeader `yaml:"add_headers"`
-	Access              []yamlAccess `yaml:"access"`
-	Auth                *yamlAuth    `yaml:"auth_basic"`
-	Autoindex           *bool        `yaml:"autoindex"`
-	ClientMaxBodySize   string       `yaml:"client_max_body_size"`
-	ProxyConnectTimeout string       `yaml:"proxy_connect_timeout"`
-	ProxyReadTimeout    string       `yaml:"proxy_read_timeout"`
-	ProxySendTimeout    string       `yaml:"proxy_send_timeout"`
-	Expires             string       `yaml:"expires"`
-	LimitRate           string       `yaml:"limit_rate"`
-	LimitRateAfter      string       `yaml:"limit_rate_after"`
-	GzipStatic          *bool        `yaml:"gzip_static"`
-	ProxySSLVerify      *bool        `yaml:"proxy_ssl_verify"`
-	ProxyBuffering      *bool        `yaml:"proxy_buffering"`
-	ProxyBuffers        *yamlBuffers `yaml:"proxy_buffers"`
-	ProxyMaxTempFile    string       `yaml:"proxy_max_temp_file_size"`
-	SetRealIPFrom       []string     `yaml:"set_real_ip_from"`
-	RealIPHeader        string       `yaml:"real_ip_header"`
-	RealIPRecursive     *bool        `yaml:"real_ip_recursive"`
+	Root                 string       `yaml:"root"`
+	Index                []string     `yaml:"index"`
+	Gzip                 *yamlGzip    `yaml:"gzip"`
+	AddHeaders           []yamlHeader `yaml:"add_headers"`
+	Access               []yamlAccess `yaml:"access"`
+	Auth                 *yamlAuth    `yaml:"auth_basic"`
+	Autoindex            *bool        `yaml:"autoindex"`
+	ClientMaxBodySize    string       `yaml:"client_max_body_size"`
+	ProxyConnectTimeout  string       `yaml:"proxy_connect_timeout"`
+	ProxyReadTimeout     string       `yaml:"proxy_read_timeout"`
+	ProxySendTimeout     string       `yaml:"proxy_send_timeout"`
+	Expires              string       `yaml:"expires"`
+	LimitRate            string       `yaml:"limit_rate"`
+	LimitRateAfter       string       `yaml:"limit_rate_after"`
+	GzipStatic           *bool        `yaml:"gzip_static"`
+	ProxySSLVerify       *bool        `yaml:"proxy_ssl_verify"`
+	ProxyInterceptErrors *bool        `yaml:"proxy_intercept_errors"`
+	ProxyBuffering       *bool        `yaml:"proxy_buffering"`
+	ProxyBuffers         *yamlBuffers `yaml:"proxy_buffers"`
+	ProxyMaxTempFile     string       `yaml:"proxy_max_temp_file_size"`
+	SetRealIPFrom        []string     `yaml:"set_real_ip_from"`
+	RealIPHeader         string       `yaml:"real_ip_header"`
+	RealIPRecursive      *bool        `yaml:"real_ip_recursive"`
 }
 
 type yamlHTTP struct {
@@ -698,6 +699,7 @@ func applyCommonToHTTP(h *HTTP, c *yamlCommon) error {
 	h.Access = c.access()
 	h.Auth = c.auth()
 	h.Autoindex = c.Autoindex
+	h.ProxyInterceptErrors = c.ProxyInterceptErrors
 	if h.Expires, err = c.expires(); err != nil {
 		return err
 	}
@@ -721,6 +723,7 @@ func applyCommonToServer(s *Server, c *yamlCommon) error {
 	s.Access = c.access()
 	s.Auth = c.auth()
 	s.Autoindex = c.Autoindex
+	s.ProxyInterceptErrors = c.ProxyInterceptErrors
 	if s.Expires, err = c.expires(); err != nil {
 		return err
 	}
@@ -749,6 +752,7 @@ func applyCommonToLocation(loc *Location, c *yamlCommon) error {
 	loc.Access = c.access()
 	loc.Auth = c.auth()
 	loc.Autoindex = c.Autoindex
+	loc.ProxyInterceptErrors = c.ProxyInterceptErrors
 	if loc.Expires, err = c.expires(); err != nil {
 		return err
 	}

@@ -22,7 +22,6 @@ type route struct {
 	rewrites []*rewriteRule
 	tryFiles []*vars.Template
 	static   *handler.Static // file mapping for try_files; nil for proxy/return
-	isProxy  bool
 }
 
 // resolveTryFiles picks the first existing candidate. The last argument is an

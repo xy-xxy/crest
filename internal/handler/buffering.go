@@ -123,8 +123,27 @@ func (b *bufferedWriter) Header() http.Header { return b.hdr }
 
 func (b *bufferedWriter) WriteHeader(code int) {
 	b.mu.Lock()
+	defer b.mu.Unlock()
+	if IsInformational(code) {
+		b.informLocked(code)
+		return
+	}
 	b.startLocked(code)
-	b.mu.Unlock()
+}
+
+// informLocked forwards an interim response such as 103 Early Hints right
+// away. The drain leaves the client's writer alone until codeSet or done, both
+// of which need the lock, so the two never write at the same time.
+func (b *bufferedWriter) informLocked(code int) {
+	if b.codeSet || b.done || b.hijacked || b.err != nil {
+		return
+	}
+	h := b.out.Header()
+	copyInto(h, b.hdr)
+	b.out.WriteHeader(code)
+	for k := range b.hdr {
+		delete(h, k) // they belong to the interim response only
+	}
 }
 
 func (b *bufferedWriter) startLocked(code int) {
@@ -388,8 +407,8 @@ func (b *bufferedWriter) drain() {
 	}
 }
 
-// copyInto publishes the staged headers onto the client's writer. Only the
-// drain goroutine ever touches the client's header map.
+// copyInto publishes the staged headers onto the client's writer. Once the
+// final status is set, only the drain goroutine touches the client's header map.
 func copyInto(dst, src http.Header) {
 	for k, vv := range src {
 		dst[k] = append([]string(nil), vv...)

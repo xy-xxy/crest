@@ -13,6 +13,7 @@ import (
 
 	"crest/internal/auth"
 	"crest/internal/config"
+	"crest/internal/handler"
 	"crest/internal/logging"
 	"crest/internal/vars"
 )
@@ -62,7 +63,7 @@ type headerAdder struct {
 }
 
 func (w *headerAdder) WriteHeader(code int) {
-	if !w.done {
+	if !w.done && !handler.IsInformational(code) {
 		w.done = true
 		for _, ch := range w.headers {
 			if ch.always || addHeaderStatuses[code] {
@@ -195,7 +196,7 @@ type expiresWriter struct {
 }
 
 func (w *expiresWriter) WriteHeader(code int) {
-	if !w.done {
+	if !w.done && !handler.IsInformational(code) {
 		w.done = true
 		if addHeaderStatuses[code] {
 			hd := w.Header()

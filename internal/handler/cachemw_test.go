@@ -2,6 +2,7 @@ package handler
 
 import (
 	"bytes"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -275,5 +276,75 @@ func TestWrapCacheOversizePreservesBodyAndReleasesBudget(t *testing.T) {
 	}
 	if len(cacheRecordSlots) != 0 {
 		t.Fatal("cache recording slot leaked")
+	}
+}
+
+// TestWrapCacheSkipsInternalErrors: "proxy_cache_valid any" covers whatever the
+// backend answers, but not an error crest raised itself, which says nothing
+// about the resource and may be one client's fault.
+func TestWrapCacheSkipsInternalErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		code     int
+		internal bool
+	}{
+		{"crest 502", http.StatusBadGateway, true},
+		{"crest 413", http.StatusRequestEntityTooLarge, true},
+		{"backend 502", http.StatusBadGateway, false},
+		{"backend 500", http.StatusInternalServerError, false},
+		{"backend 404", http.StatusNotFound, false},
+	} {
+		for _, buffering := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/buffering=%v", tc.name, buffering), func(t *testing.T) {
+				c, err := cache.Open(filepath.Join(t.TempDir(), "cache"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				var hits atomic.Int32
+				var h http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if hits.Add(1) > 1 {
+						w.Write([]byte("recovered"))
+						return
+					}
+					if tc.internal {
+						w.Header().Set(InternalErrorHeader, "1")
+					}
+					w.WriteHeader(tc.code)
+					w.Write([]byte("failed"))
+				})
+				if buffering {
+					h = WrapProxyBuffering(h, BufferOptions{})
+				}
+				h = WrapCache(h, c, []CacheValid{{Codes: map[int]bool{-1: true}, TTL: time.Minute}})
+				get := func() *httptest.ResponseRecorder {
+					w := httptest.NewRecorder()
+					h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "http://example.test/x", nil))
+					return w
+				}
+				check := func(w *httptest.ResponseRecorder, code int, body, status string) {
+					t.Helper()
+					if got := w.Header().Get("X-Cache-Status"); w.Code != code || w.Body.String() != body || got != status {
+						t.Errorf("got %d %q %q, want %d %q %q", w.Code, w.Body, got, code, body, status)
+					}
+				}
+
+				first := get()
+				if !tc.internal {
+					check(first, tc.code, "failed", "MISS")
+					check(get(), tc.code, "failed", "HIT")
+					return
+				}
+				check(first, tc.code, "failed", "")
+				if first.Header().Get(InternalErrorHeader) == "" {
+					t.Error("the marker error_page relies on is gone")
+				}
+				check(get(), http.StatusOK, "recovered", "MISS")
+				check(get(), http.StatusOK, "recovered", "HIT")
+			})
+		}
+	}
+	if ttl := cacheTTL(502, http.Header{InternalErrorHeader: {"1"}, "Cache-Control": {"max-age=60"}},
+		[]CacheValid{{Codes: map[int]bool{-1: true}, TTL: time.Minute}}); ttl != 0 {
+		t.Errorf("cacheTTL of an internal error = %v, want 0", ttl)
 	}
 }

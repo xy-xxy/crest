@@ -57,40 +57,41 @@ type StreamServer struct {
 }
 
 type HTTP struct {
-	Servers             []*Server
-	Upstreams           map[string]*Upstream
-	LogFormats          map[string]string
-	AccessLog           string // "" = stdout, "off" = disabled
-	AccessLogFormat     string
-	ErrorLog            string // "" = stderr
-	ErrorLevel          string
-	Root                string
-	Index               []string
-	Gzip                GzipSettings
-	LimitReqZones       map[string]LimitReqZone
-	LimitConnZones      map[string]LimitConnZone
-	CachePaths          map[string]string // keys_zone name → directory
-	ClientMaxBody       *int64
-	AddHeaders          []AddHeader
-	Access              []AccessRule
-	Auth                *AuthBasic
-	Autoindex           *bool
-	Maps                []MapVar
-	ProxyConnectTimeout *time.Duration
-	ProxyReadTimeout    *time.Duration
-	ProxySendTimeout    *time.Duration
-	ProxySSLVerify      *bool
-	ProxyBuffering      *bool  // nginx proxy_buffering; nil = inherit, default on
-	ProxyBufferMem      *int64 // proxy_buffers count*size: bytes held in memory
-	ProxyMaxTempFile    *int64 // proxy_max_temp_file_size; 0 disables the spill
-	Expires             *Expires
-	ServerTokens        *bool
-	BlockActuator       *bool // nil = default on
-	SSLProtocols        []string
-	LimitRate           *int64 // bytes/sec, 0 = unlimited
-	LimitRateAfter      *int64 // bytes sent before limiting starts
-	GzipStatic          *bool
-	RealIP              RealIP
+	Servers              []*Server
+	Upstreams            map[string]*Upstream
+	LogFormats           map[string]string
+	AccessLog            string // "" = stdout, "off" = disabled
+	AccessLogFormat      string
+	ErrorLog             string // "" = stderr
+	ErrorLevel           string
+	Root                 string
+	Index                []string
+	Gzip                 GzipSettings
+	LimitReqZones        map[string]LimitReqZone
+	LimitConnZones       map[string]LimitConnZone
+	CachePaths           map[string]string // keys_zone name → directory
+	ClientMaxBody        *int64
+	AddHeaders           []AddHeader
+	Access               []AccessRule
+	Auth                 *AuthBasic
+	Autoindex            *bool
+	Maps                 []MapVar
+	ProxyConnectTimeout  *time.Duration
+	ProxyReadTimeout     *time.Duration
+	ProxySendTimeout     *time.Duration
+	ProxySSLVerify       *bool
+	ProxyInterceptErrors *bool  // nginx proxy_intercept_errors; nil = inherit, default off
+	ProxyBuffering       *bool  // nginx proxy_buffering; nil = inherit, default on
+	ProxyBufferMem       *int64 // proxy_buffers count*size: bytes held in memory
+	ProxyMaxTempFile     *int64 // proxy_max_temp_file_size; 0 disables the spill
+	Expires              *Expires
+	ServerTokens         *bool
+	BlockActuator        *bool // nil = default on
+	SSLProtocols         []string
+	LimitRate            *int64 // bytes/sec, 0 = unlimited
+	LimitRateAfter       *int64 // bytes sent before limiting starts
+	GzipStatic           *bool
+	RealIP               RealIP
 }
 
 // Expires is a parsed "expires" directive (ngx_http_headers_module).
@@ -169,44 +170,45 @@ type GzipSettings struct {
 }
 
 type Server struct {
-	Listens             []Listen
-	ServerNames         []string
-	Root                string
-	Index               []string
-	AccessLog           string
-	AccessLogFormat     string
-	Locations           []*Location
-	Rewrites            []Rewrite
-	SSLCert             string
-	SSLKey              string
-	Gzip                GzipSettings
-	LimitReq            *LimitReqUse
-	LimitConn           *LimitConnUse
-	ProxyCache          string // "" = unset, "off" = disabled
-	CacheValids         []CacheValid
-	ErrorPages          []ErrorPage
-	ClientMaxBody       *int64
-	AddHeaders          []AddHeader
-	Access              []AccessRule
-	Auth                *AuthBasic
-	Autoindex           *bool
-	ProxyConnectTimeout *time.Duration
-	ProxyReadTimeout    *time.Duration
-	ProxySendTimeout    *time.Duration
-	ProxySSLVerify      *bool
-	ProxyBuffering      *bool  // nginx proxy_buffering; nil = inherit, default on
-	ProxyBufferMem      *int64 // proxy_buffers count*size: bytes held in memory
-	ProxyMaxTempFile    *int64 // proxy_max_temp_file_size; 0 disables the spill
-	Expires             *Expires
-	ServerTokens        *bool
-	BlockActuator       *bool // nil = inherit from http
-	SSLProtocols        []string
-	LimitRate           *int64
-	LimitRateAfter      *int64
-	GzipStatic          *bool
-	RealIP              RealIP
-	ValidReferers       []string
-	Line                int
+	Listens              []Listen
+	ServerNames          []string
+	Root                 string
+	Index                []string
+	AccessLog            string
+	AccessLogFormat      string
+	Locations            []*Location
+	Rewrites             []Rewrite
+	SSLCert              string
+	SSLKey               string
+	Gzip                 GzipSettings
+	LimitReq             *LimitReqUse
+	LimitConn            *LimitConnUse
+	ProxyCache           string // "" = unset, "off" = disabled
+	CacheValids          []CacheValid
+	ErrorPages           []ErrorPage
+	ClientMaxBody        *int64
+	AddHeaders           []AddHeader
+	Access               []AccessRule
+	Auth                 *AuthBasic
+	Autoindex            *bool
+	ProxyConnectTimeout  *time.Duration
+	ProxyReadTimeout     *time.Duration
+	ProxySendTimeout     *time.Duration
+	ProxySSLVerify       *bool
+	ProxyInterceptErrors *bool  // nginx proxy_intercept_errors; nil = inherit, default off
+	ProxyBuffering       *bool  // nginx proxy_buffering; nil = inherit, default on
+	ProxyBufferMem       *int64 // proxy_buffers count*size: bytes held in memory
+	ProxyMaxTempFile     *int64 // proxy_max_temp_file_size; 0 disables the spill
+	Expires              *Expires
+	ServerTokens         *bool
+	BlockActuator        *bool // nil = inherit from http
+	SSLProtocols         []string
+	LimitRate            *int64
+	LimitRateAfter       *int64
+	GzipStatic           *bool
+	RealIP               RealIP
+	ValidReferers        []string
+	Line                 int
 }
 
 type ErrorPage struct {
@@ -215,45 +217,46 @@ type ErrorPage struct {
 }
 
 type Location struct {
-	Modifier            string // "", "=", "~", "~*", "^~"
-	Pattern             string
-	Root                string
-	Alias               string
-	Index               []string
-	ProxyPass           string
-	ReturnCode          int
-	ReturnArg           string
-	Rewrites            []Rewrite
-	TryFiles            []string
-	Gzip                GzipSettings
-	LimitReq            *LimitReqUse
-	LimitConn           *LimitConnUse
-	ProxyCache          string
-	CacheValids         []CacheValid
-	ProxyHeaders        []ProxyHeader
-	CookiePaths         []CookiePath
-	ClientMaxBody       *int64
-	AddHeaders          []AddHeader
-	Access              []AccessRule
-	Auth                *AuthBasic
-	Autoindex           *bool
-	ProxyConnectTimeout *time.Duration
-	ProxyReadTimeout    *time.Duration
-	ProxySendTimeout    *time.Duration
-	ProxySSLVerify      *bool
-	ProxyBuffering      *bool  // nginx proxy_buffering; nil = inherit, default on
-	ProxyBufferMem      *int64 // proxy_buffers count*size: bytes held in memory
-	ProxyMaxTempFile    *int64 // proxy_max_temp_file_size; 0 disables the spill
-	Expires             *Expires
-	ProxyRedirects      []ProxyRedirect
-	HideHeaders         []string
-	PassHeaders         []string
-	LimitRate           *int64
-	LimitRateAfter      *int64
-	GzipStatic          *bool
-	RealIP              RealIP
-	ValidReferers       []string
-	Line                int
+	Modifier             string // "", "=", "~", "~*", "^~"
+	Pattern              string
+	Root                 string
+	Alias                string
+	Index                []string
+	ProxyPass            string
+	ReturnCode           int
+	ReturnArg            string
+	Rewrites             []Rewrite
+	TryFiles             []string
+	Gzip                 GzipSettings
+	LimitReq             *LimitReqUse
+	LimitConn            *LimitConnUse
+	ProxyCache           string
+	CacheValids          []CacheValid
+	ProxyHeaders         []ProxyHeader
+	CookiePaths          []CookiePath
+	ClientMaxBody        *int64
+	AddHeaders           []AddHeader
+	Access               []AccessRule
+	Auth                 *AuthBasic
+	Autoindex            *bool
+	ProxyConnectTimeout  *time.Duration
+	ProxyReadTimeout     *time.Duration
+	ProxySendTimeout     *time.Duration
+	ProxySSLVerify       *bool
+	ProxyInterceptErrors *bool  // nginx proxy_intercept_errors; nil = inherit, default off
+	ProxyBuffering       *bool  // nginx proxy_buffering; nil = inherit, default on
+	ProxyBufferMem       *int64 // proxy_buffers count*size: bytes held in memory
+	ProxyMaxTempFile     *int64 // proxy_max_temp_file_size; 0 disables the spill
+	Expires              *Expires
+	ProxyRedirects       []ProxyRedirect
+	HideHeaders          []string
+	PassHeaders          []string
+	LimitRate            *int64
+	LimitRateAfter       *int64
+	GzipStatic           *bool
+	RealIP               RealIP
+	ValidReferers        []string
+	Line                 int
 }
 
 type ProxyHeader struct {
@@ -678,6 +681,12 @@ func loadHTTP(cfg *Config, block []Directive) (*HTTP, error) {
 				return nil, err
 			}
 			h.ProxySSLVerify = b
+		case "proxy_intercept_errors":
+			b, err := parseOnOff(d)
+			if err != nil {
+				return nil, err
+			}
+			h.ProxyInterceptErrors = b
 		case "proxy_buffering":
 			b, err := parseOnOff(d)
 			if err != nil {
@@ -909,6 +918,12 @@ func loadServer(cfg *Config, sd *Directive) (*Server, error) {
 				return nil, errDirective(d, "needs at least one referer rule")
 			}
 			s.ValidReferers = append(s.ValidReferers, d.Args...)
+		case "proxy_intercept_errors":
+			b, err := parseOnOff(d)
+			if err != nil {
+				return nil, err
+			}
+			s.ProxyInterceptErrors = b
 		case "proxy_buffering":
 			b, err := parseOnOff(d)
 			if err != nil {
@@ -1153,6 +1168,12 @@ func loadLocation(cfg *Config, ld *Directive) ([]*Location, error) {
 				return nil, errDirective(d, "needs at least one referer rule")
 			}
 			loc.ValidReferers = append(loc.ValidReferers, d.Args...)
+		case "proxy_intercept_errors":
+			b, err := parseOnOff(d)
+			if err != nil {
+				return nil, err
+			}
+			loc.ProxyInterceptErrors = b
 		case "proxy_buffering":
 			b, err := parseOnOff(d)
 			if err != nil {
@@ -1195,6 +1216,9 @@ func loadLocation(cfg *Config, ld *Directive) ([]*Location, error) {
 			}
 			if len(k.Index) == 0 {
 				k.Index = loc.Index
+			}
+			if k.ProxyInterceptErrors == nil {
+				k.ProxyInterceptErrors = loc.ProxyInterceptErrors
 			}
 			k.RealIP = k.RealIP.Inherit(loc.RealIP)
 		}

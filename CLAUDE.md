@@ -57,9 +57,11 @@ real_ip (`realip.go`) overwrites `r.RemoteAddr` in place right after the vhost m
 
 `block_actuator` (`security.go`, on by default, http/server scope) returns 403 for any `/actuator` path segment *before* location handlers, so no location or cache can override it. It is re-checked after every step that can change `r.URL.Path` (location rewrites, try_files, `error_page` sub-requests) and bypasses `errorPageWriter`. A new internal-redirect path in `dispatch` needs the same check.
 
-Middleware is wrapped in `buildRoute`, and **wrap order is the request order reversed**. Innermost is the terminal handler from `buildHandler` (`returnHandler` | `handler.Proxy` | `handler.Static`), then cache, gzip, add_header, expires, limit_rate, limit_req/limit_conn, body-size limit, valid_referers, access/auth, and outermost a location-level real_ip. Inserting a new policy in the wrong position changes observable semantics (e.g. gzip must sit outside the cache so cached bytes stay uncompressed).
+Middleware is wrapped in `buildRoute`, and **wrap order is the request order reversed**. Innermost is the terminal handler from `buildHandler` (`returnHandler` | `handler.Proxy` | `handler.Static`), then proxy buffering, cache, `wrapErrorOrigin`, gzip, add_header, expires, limit_rate, limit_req/limit_conn, body-size limit, valid_referers, access/auth, and outermost a location-level real_ip. Inserting a new policy in the wrong position changes observable semantics (e.g. gzip must sit outside the cache so cached bytes stay uncompressed).
 
-Response interception is done with layered `http.ResponseWriter` wrappers in `handler.go` / `policy.go` (`respWriter` counts bytes/status, `errorPageWriter` intercepts crest-generated errors but not upstream ones, `statusOverrideWriter`, `headerAdder`, `expiresWriter`). Each wrapper must forward `Flush` and `Hijack` or streaming responses and WebSocket upgrades break.
+`wrapErrorOrigin` (`errorpage.go`) sits directly around the handler and its cache because only there can crest's own errors (`InternalErrorHeader`, set by the proxy's 502/413 and never cached) be told from upstream ones. It applies `proxy_intercept_errors` by marking each error response as "replace" or "pass through"; `errorPageWriter` acts on the mark, and `serveErrorPage` then answers with the configured `error_page` or the built-in page.
+
+Response interception is done with layered `http.ResponseWriter` wrappers in `handler.go` / `policy.go` (`respWriter` counts bytes/status, `errorPageWriter` intercepts every error not marked "pass through", `statusOverrideWriter`, `headerAdder`, `expiresWriter`). Each wrapper must forward `Flush` and `Hijack` or streaming responses and WebSocket upgrades break.
 
 ### Control channel and reload
 

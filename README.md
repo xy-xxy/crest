@@ -4,12 +4,12 @@
 </tr></table>
 
 ![Go](https://img.shields.io/badge/Go-1.20%2B-00ADD8?logo=go&logoColor=white)
-![Version](https://img.shields.io/badge/version-v1.4.2-17a2c6)
+![Version](https://img.shields.io/badge/version-v1.5.0-17a2c6)
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20(amd64%2Farm64)-555)
 ![Tests](https://img.shields.io/badge/tests-9%20packages%20passing-brightgreen)
 ![Config](https://img.shields.io/badge/config-nginx.conf%20%2B%20YAML-17a2c6)
 
-> Release notes: [English](RELEASE_NOTES_EN.md) · [中文](RELEASE_NOTES_CN.md) — current version **v1.4.2**
+> Release notes: [English](RELEASE_NOTES_EN.md) · [中文](RELEASE_NOTES_CN.md) — current version **v1.5.0**
 
 crest is a single-binary, zero-dependency web server and reverse proxy. It runs
 your existing `nginx.conf` as-is, adds a cleaner native YAML format, and ships a
@@ -121,9 +121,9 @@ After starting, visit <http://localhost:8080/> (static page) and
 |---|---|
 | main | `http` `stream` `ui` `log_rotate` (top-level built-in size/count/age log rotation; `events` / `worker_processes` etc. are accepted but ignored) |
 | any scope | `include` (file or glob patterns & nested includes, resolved relative to the main config directory) |
-| http | `server` `upstream` `log_format` `access_log` `error_log` `root` `index` `gzip*` `limit_req_zone` `limit_conn_zone` `proxy_cache_path` `client_max_body_size` `server_tokens` `block_actuator` `ssl_protocols` `expires` `proxy_buffering` `proxy_buffers` `proxy_max_temp_file_size` |
-| server | `listen` (with `ssl` / `default`) `server_name` `root` `index` `access_log` `location` `rewrite` `ssl_certificate` `ssl_certificate_key` `gzip*` `limit_req` `limit_conn` `proxy_cache` `proxy_cache_valid` `error_page` `client_max_body_size` `server_tokens` `block_actuator` `ssl_protocols` `expires` `proxy_buffering` `proxy_buffers` `proxy_max_temp_file_size` |
-| location | `root` `alias` `index` `proxy_pass` `return` `rewrite` `try_files` (incl. `@named`) `gzip*` `limit_req` `limit_conn` `proxy_cache` `proxy_cache_valid` `proxy_set_header` `proxy_cookie_path` `proxy_redirect` `proxy_hide_header` `proxy_pass_header` `client_max_body_size` `add_header` `allow`/`deny` `auth_basic`/`auth_basic_user_file` `autoindex` `expires` `proxy_connect_timeout`/`proxy_read_timeout` `proxy_buffering`/`proxy_buffers`/`proxy_max_temp_file_size` |
+| http | `server` `upstream` `log_format` `access_log` `error_log` `root` `index` `gzip*` `limit_req_zone` `limit_conn_zone` `proxy_cache_path` `client_max_body_size` `server_tokens` `block_actuator` `ssl_protocols` `expires` `proxy_buffering` `proxy_buffers` `proxy_max_temp_file_size` `proxy_intercept_errors` |
+| server | `listen` (with `ssl` / `default`) `server_name` `root` `index` `access_log` `location` `rewrite` `ssl_certificate` `ssl_certificate_key` `gzip*` `limit_req` `limit_conn` `proxy_cache` `proxy_cache_valid` `error_page` `client_max_body_size` `server_tokens` `block_actuator` `ssl_protocols` `expires` `proxy_buffering` `proxy_buffers` `proxy_max_temp_file_size` `proxy_intercept_errors` |
+| location | `root` `alias` `index` `proxy_pass` `return` `rewrite` `try_files` (incl. `@named`) `gzip*` `limit_req` `limit_conn` `proxy_cache` `proxy_cache_valid` `proxy_set_header` `proxy_cookie_path` `proxy_redirect` `proxy_hide_header` `proxy_pass_header` `client_max_body_size` `add_header` `allow`/`deny` `auth_basic`/`auth_basic_user_file` `autoindex` `expires` `proxy_connect_timeout`/`proxy_read_timeout` `proxy_buffering`/`proxy_buffers`/`proxy_max_temp_file_size` `proxy_intercept_errors` |
 | upstream | `server` (with `weight=` `max_fails=` `fail_timeout=` `backup` `down`) `least_conn` `ip_hash` |
 | stream | `upstream` `server` |
 | stream server | `listen` (with `udp`) `proxy_pass` `proxy_timeout` `proxy_connect_timeout` `proxy_responses` |
@@ -416,9 +416,17 @@ same address; hostnames are compared as written, so changing `localhost:80` to
   failover; UDP keeps a session per client address, `proxy_responses` controls
   early session teardown
 - **error_page**: intercepts crest-generated errors (404/502/503 …), internally
-  redirects to a custom page keeping the original status; upstream errors pass
-  through (matching `proxy_intercept_errors off`, so a backend's JSON error is
-  never replaced with HTML)
+  redirects to a custom page keeping the original status. A status without an
+  `error_page`, or whose page is missing, gets crest's built-in HTML error page
+  (self-contained, light/dark, signed according to `server_tokens`). A `return`
+  with its own text, such as `return 403 "text"`, is sent as written
+- **proxy_intercept_errors**: off by default, so an upstream's 4xx/5xx passes
+  through untouched and a backend's JSON error is never replaced with HTML. When
+  on (http, server or location; nearest scope wins), an upstream status of 400 or
+  above, including one replayed from `proxy_cache`, is replaced by the matching
+  `error_page` or the built-in page, and the upstream's headers are dropped
+  except `WWW-Authenticate` on a 401. Unlike nginx, a code without an
+  `error_page` is replaced too, and an upstream 3xx is never intercepted
 - **client_max_body_size**: 413 over the limit, enforced while reading chunked bodies
 - **add_header**: supports `always`; nginx nearest-scope override (a location's
   own headers shadow server/http)
@@ -514,7 +522,7 @@ By default the script uses
 `WIN7_GOROOT=/path/to/go1.20.14 ./build.sh` to use another installation.
 The other three targets continue using `go` from PATH. No global SDK settings
 are changed; a missing or incorrect Win7 SDK stops the script before building.
-Build outputs default to `dist/`. Use `OUTPUT_DIR=dist/v1.4.2 ./build.sh` for
+Build outputs default to `dist/`. Use `OUTPUT_DIR=dist/v1.5.0 ./build.sh` for
 a versioned directory. Download packaged binaries from
 [GitHub Releases](https://github.com/xy-xxy/crest/releases); release binaries
 and checksums are no longer tracked at the repository root.

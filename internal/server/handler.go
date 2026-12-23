@@ -27,7 +27,7 @@ func (w *respWriter) ensureHeaders() {
 }
 
 func (w *respWriter) WriteHeader(code int) {
-	if w.status == 0 {
+	if w.status == 0 && !handler.IsInformational(code) {
 		w.status = code
 		w.ensureHeaders()
 	}
@@ -58,14 +58,14 @@ func (w *respWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	return nil, nil, errors.New("hijacking not supported")
 }
 
-// errorPageWriter intercepts matching error statuses so dispatch can serve
-// the configured error_page instead. Upstream responses are left alone
-// (proxy_intercept_errors off) unless the proxy handler marked the response
-// as crest-generated.
+// errorPageWriter holds back error responses so ServeHTTP can answer with an
+// error page instead: every status from 400 up, plus redirects that have an
+// error_page of their own. A response errorOriginWriter marked with
+// PassErrorHeader (an upstream's, or a return with its own text) goes through
+// unchanged.
 type errorPageWriter struct {
 	http.ResponseWriter
 	pages       map[int]string
-	proxyRoute  bool
 	intercepted int
 	started     bool
 }
@@ -74,24 +74,21 @@ func (w *errorPageWriter) WriteHeader(code int) {
 	if w.intercepted != 0 {
 		return
 	}
-	if !w.started {
-		fromCrest := !w.proxyRoute || w.Header().Get(handler.InternalErrorHeader) != ""
-		if uri := w.pages[code]; uri != "" && fromCrest {
-			w.intercepted = code
-			// The intercepted response never reaches the client, so neither
-			// should the headers it staged: its Content-Type would mislabel
-			// the error page (an HTML page served as the 502's text/plain
-			// renders as source), and the internal marker would leak. nginx
-			// builds the error page as a fresh response; do the same.
-			h := w.Header()
-			for k := range h {
-				delete(h, k)
-			}
-			return
-		}
+	h := w.Header()
+	if handler.IsInformational(code) {
+		handler.DelMarkers(h) // the backend's: nothing has filtered these headers
+		w.ResponseWriter.WriteHeader(code)
+		return
+	}
+	if !w.started && h.Get(handler.PassErrorHeader) == "" &&
+		(code >= 400 || code >= 300 && w.pages[code] != "") {
+		// The staged headers stay for now: which of them survive depends on
+		// the page that replaces this response.
+		w.intercepted = code
+		return
 	}
 	w.started = true
-	w.Header().Del(handler.InternalErrorHeader)
+	handler.DelMarkers(h)
 	w.ResponseWriter.WriteHeader(code)
 }
 
@@ -107,6 +104,7 @@ func (w *errorPageWriter) Flush() {
 	if w.intercepted != 0 {
 		return
 	}
+	w.started = true // flushing sends the header
 	if f, ok := w.ResponseWriter.(http.Flusher); ok {
 		f.Flush()
 	}
@@ -127,8 +125,12 @@ type statusOverrideWriter struct {
 	wrote bool
 }
 
-func (w *statusOverrideWriter) WriteHeader(int) {
+func (w *statusOverrideWriter) WriteHeader(code int) {
 	if w.wrote {
+		return
+	}
+	if handler.IsInformational(code) {
+		w.ResponseWriter.WriteHeader(code)
 		return
 	}
 	w.wrote = true
@@ -137,9 +139,18 @@ func (w *statusOverrideWriter) WriteHeader(int) {
 
 func (w *statusOverrideWriter) Write(b []byte) (int, error) {
 	if !w.wrote {
-		w.WriteHeader(0)
+		w.WriteHeader(http.StatusOK) // replaced by w.code
 	}
 	return w.ResponseWriter.Write(b)
+}
+
+func (w *statusOverrideWriter) Flush() {
+	if !w.wrote {
+		w.WriteHeader(http.StatusOK) // flushing sends the header; without this, a 200
+	}
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
 }
 
 type returnHandler struct {
@@ -160,11 +171,13 @@ func (h *returnHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if arg != "" {
+	if arg != "" || (h.arg != nil && h.code >= 400) {
+		// the configured text is the response; no error page may replace it
+		w.Header().Set(handler.PassErrorHeader, "1")
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.WriteHeader(h.code)
 		io.WriteString(w, arg)
 		return
 	}
-	w.WriteHeader(h.code)
+	w.WriteHeader(h.code) // from 400 up an error page supplies the body
 }

@@ -4,6 +4,35 @@ A drop-in nginx alternative written in Go: single binary, zero runtime
 dependencies, natively compatible with `nginx.conf`, plus a cleaner YAML config
 format and a built-in browser admin console.
 
+## v1.5.0 — 2026-12-23
+
+- Added a built-in Crest branded HTML error page: self-contained HTML5 with
+  per-status semantic inline SVG vector icons (`4xx` amber warning and `5xx` coral
+  error accents, ~3.6 KB per page, zero external requests, automatic light/dark
+  theme and narrow-viewport adaptation, with footer signature honoring
+  `server_tokens`). Crest's own errors (`401`, `403`, `404`, `405`, `413`, `500`,
+  `502`, `503`, and bodyless `return 4xx/5xx`) now serve this page by default while
+  preserving `WWW-Authenticate`, `Allow`, and `add_header ... always` headers.
+  Explicit `error_page` rules still take precedence (falling back to the built-in
+  page under the original error code if the target is missing); `return <code>
+  "text"`, default `/actuator` denials, and control-channel endpoints remain plain
+  text.
+- Added `proxy_intercept_errors` across `http`, `server`, and `location` scopes in
+  both nginx syntax and YAML (nearest-scope inheritance, default `off` / `false` so
+  backend JSON API errors pass through untouched). When enabled, upstream `>= 400`
+  responses are replaced by the configured `error_page` or the built-in Crest error
+  page, stripping upstream headers such as `Set-Cookie`.
+- Internal `error_page` redirects now convert non-`HEAD` methods to `GET` and strip
+  `Range` and `If-*` conditional headers (matching nginx so failed `POST` requests
+  can serve static error pages instead of hitting `405`), and `@named` proxy
+  locations reached via `try_files` now honor `proxy_intercept_errors`.
+- Fixed proxy, buffering, and cache edge cases: chunked request bodies exceeding
+  `client_max_body_size` on `proxy_pass` routes now return `413` instead of `502`
+  and no longer count against `upstream` `max_fails`; `103 Early Hints`
+  informational responses no longer lock buffered status or skew `Server` headers,
+  stats, and access logs; and `proxy_cache_valid any` no longer caches Crest's own
+  `502` / `413` internal errors.
+
 ## v1.4.2 — 2026-12-17
 
 - Deduplicated `log/console.log` output when `stderr` already targets that file

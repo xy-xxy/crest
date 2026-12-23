@@ -117,6 +117,13 @@ func (rec *cacheRecorder) WriteHeader(code int) {
 	}
 	rec.wrote = true
 	rec.status = code
+	if rec.Header().Get(InternalErrorHeader) != "" {
+		// crest's own 502 or 413 is not a response from the backend, and may be
+		// one client's fault: stored, it would be served to everybody else.
+		rec.flushed = true
+		rec.ResponseWriter.WriteHeader(code)
+		return
+	}
 	rec.Header().Set("X-Cache-Status", "MISS")
 	rec.header = rec.Header().Clone()
 	rec.header.Del("X-Cache-Status")
@@ -205,9 +212,10 @@ func (rec *cacheRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 }
 
 // cacheTTL follows nginx precedence: upstream Cache-Control, then Expires,
-// then proxy_cache_valid. Set-Cookie responses are never cached.
+// then proxy_cache_valid. Set-Cookie responses and crest's own errors are never
+// cached.
 func cacheTTL(status int, h http.Header, valids []CacheValid) time.Duration {
-	if h == nil || h.Get("Set-Cookie") != "" {
+	if h == nil || h.Get("Set-Cookie") != "" || h.Get(InternalErrorHeader) != "" {
 		return 0
 	}
 	cc := strings.ToLower(h.Get("Cache-Control"))

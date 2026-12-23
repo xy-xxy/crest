@@ -2,6 +2,30 @@
 
 本项目遵循语义化版本。
 
+## v1.5.0 — 2026-12-23
+
+- 新增内置 Crest 专属现代卡片风 HTML 错误页：自包含 HTML5 与内联语义化 SVG 线性矢量图标
+  （区分 `4xx` 告警与 `5xx` 异常柔和配色，单页约 3.6 KB，零外部网络请求，自适应浅色/深色系统
+  主题与移动端窄屏；页脚署名严格遵循 `server_tokens` 控制是否展示版本号）。默认接管 Crest 自身
+  产生的错误（路由与静态资源 `403/404/405`、认证 `401`、限流 `503`、请求体超限 `413`、上游不
+  可达 `502`、无正文的 `return 4xx/5xx` 等），并完整保留 `WWW-Authenticate`、`Allow` 及
+  `add_header ... always` 响应头。用户显式配置的 `error_page` 优先（目标文件缺失时自动回退至内
+  置页且保留原错误码）；带显式文本的 `return <code> "text"`、默认 `/actuator` 安全拦截及管理台
+  控制通道接口仍保持原有纯文本行为不变。
+- 新增 `proxy_intercept_errors` 指令（`http` / `server` / `location` 三层按就近原则继承，
+  nginx 语法与 YAML 均支持，默认关闭以保护后端业务接口返回的 JSON 错误）：开启后，上游后端返
+  回的 `>= 400` 错误响应也会统一替换为自定义 `error_page` 或内置 Crest 错误页，并自动剥离上游
+  `Set-Cookie` 等响应头。
+- 自定义 `error_page` 内部重定向现将非 `HEAD` 请求方法转为 `GET`，并剥离 `Range` 与 `If-*`
+  条件请求头（与 nginx 一致，修复 `POST` 请求出错跳转静态错误页时返回 `405` 的问题）；
+  `try_files` 跳转 `@named` 代理路由时上游错误现按 `proxy_intercept_errors` 控制，不再被默认
+  误拦。
+- 修复代理、缓冲与缓存边界问题：① 无 `Content-Length` 的 Chunked 请求体超
+  `client_max_body_size` 在代理路由上现准确返回 `413`（此前误报 `502` 且会误计入 `upstream`
+  节点故障熔断）；② 修复上游发送 `103 Early Hints` 临时响应时干扰 `proxy_buffering` 错误拦截、
+  `Server` 响应头、访问日志与状态统计的问题；③ 禁止 `proxy_cache_valid any` 将 Crest 自身产生
+  的代理错误（`502` / `413`）写入共享缓存。
+
 ## v1.4.2 — 2026-12-17
 
 - 消除 `log/console.log` 重复双写与轮转后旧备份残留写入：当外部守护进程（如配置了

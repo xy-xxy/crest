@@ -43,7 +43,7 @@ type gzipWriter struct {
 }
 
 func (w *gzipWriter) WriteHeader(code int) {
-	if !w.decided {
+	if !w.decided && !IsInformational(code) {
 		w.decide(code)
 	}
 	w.ResponseWriter.WriteHeader(code)
@@ -59,6 +59,9 @@ func (w *gzipWriter) decide(code int) {
 	}
 	if h.Get("Content-Encoding") != "" {
 		return
+	}
+	if h.Get(InternalErrorHeader) != "" {
+		return // an uncompressed error page replaces this body
 	}
 	ct := h.Get("Content-Type")
 	if i := strings.IndexByte(ct, ';'); i >= 0 {
