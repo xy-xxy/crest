@@ -7,8 +7,27 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
 )
+
+// Exercise the SCM command-line boundary without opening a real service.
+func TestWindowsServiceBinaryPathName(t *testing.T) {
+	for _, tc := range []struct{ line, exe, config string }{
+		{`"C:\Program Files\Crest\crest.exe" run-service -c "C:\Program Files\Crest\crest.yml"`,
+			`C:\Program Files\Crest\crest.exe`, `C:\Program Files\Crest\crest.yml`},
+		{`C:\Crest\crest.exe run-service -c C:\Crest\crest.yml`,
+			`C:\Crest\crest.exe`, `C:\Crest\crest.yml`},
+		{`C:\Crest\crest.exe -c="C:\Crest 配置\crest.yml"`,
+			`C:\Crest\crest.exe`, `C:\Crest 配置\crest.yml`},
+	} {
+		args, err := windows.DecomposeCommandLine(tc.line)
+		if err != nil || len(args) == 0 || args[0] != tc.exe || configArgument(args[1:]) != tc.config {
+			t.Errorf("BinaryPathName %q: args = %q, err = %v, want executable %q and config %q",
+				tc.line, args, err, tc.exe, tc.config)
+		}
+	}
+}
 
 type serviceExit struct {
 	specific bool

@@ -111,3 +111,44 @@ func TestLinuxServiceDoesNotShadowVendorUnit(t *testing.T) {
 		t.Fatal("created overriding unit")
 	}
 }
+
+func TestLinuxServiceInspect(t *testing.T) {
+	dir := t.TempDir()
+	unit := filepath.Join(dir, "crest.service")
+	spec, err := makeServiceSpec("/opt/crest app/crest", "/etc/crest app/crest.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(unit, []byte(systemdUnit(spec)), 0644); err != nil {
+		t.Fatal(err)
+	}
+	manual := filepath.Join(dir, "custom.service")
+	writeConf(t, manual, `[Service]
+ExecStart=-@/opt/crest/crest crest run-service \
+    -c=/opt/crest/crest.yml
+ExecReload=/other -s reload -c /other.yml
+`)
+	for _, tc := range []struct {
+		output  string
+		err     error
+		unit    string
+		want    serviceState
+		wantErr bool
+	}{
+		{"LoadState=loaded\nActiveState=active\n", nil, unit, serviceState{true, spec.Executable, "/etc/crest app/crest.yml"}, false},
+		{"ActiveState=active\nLoadState=loaded\n", nil, manual, serviceState{true, "/opt/crest/crest", "/opt/crest/crest.yml"}, false},
+		{"LoadState=loaded\nActiveState=inactive\n", nil, unit, serviceState{false, spec.Executable, "/etc/crest app/crest.yml"}, false},
+		{"LoadState=loaded\nActiveState=activating\n", nil, unit, serviceState{false, spec.Executable, "/etc/crest app/crest.yml"}, false},
+		{"LoadState=loaded\nActiveState=active\n", nil, filepath.Join(dir, "vendor"), serviceState{Running: true}, false},
+		{"LoadState=not-found\nActiveState=inactive\n", nil, filepath.Join(dir, "none"), serviceState{}, false},
+		// no systemd on this host
+		{"", errors.New("exec: not found"), filepath.Join(dir, "none"), serviceState{}, false},
+		{"Failed to connect to bus", errors.New("exit status 1"), unit, serviceState{false, spec.Executable, "/etc/crest app/crest.yml"}, true},
+	} {
+		m := &linuxServiceManager{unitPath: tc.unit, command: func(...string) ([]byte, error) { return []byte(tc.output), tc.err }}
+		got, err := m.Inspect()
+		if got != tc.want || (err != nil) != tc.wantErr {
+			t.Errorf("%q: Inspect() = %+v, %v; want %+v", tc.output, got, err, tc.want)
+		}
+	}
+}

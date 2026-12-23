@@ -82,6 +82,33 @@ func (m *linuxServiceManager) Status() (string, error) {
 	}
 	return strings.TrimSpace(string(b)), nil
 }
+func (m *linuxServiceManager) Inspect() (serviceState, error) {
+	var state serviceState
+	unit, unitErr := os.ReadFile(m.unitPath)
+	if unitErr == nil {
+		state.Executable, state.Config = parseSystemdUnit(string(unit))
+	}
+	b, err := m.command("show", "crest.service", "--property=LoadState", "--property=ActiveState")
+	if err != nil {
+		// Without a unit file, a failing systemctl means a host that does not
+		// run systemd (container, other init), not a service we cannot see.
+		if os.IsNotExist(unitErr) {
+			return serviceState{}, nil
+		}
+		return state, fmt.Errorf("systemctl show: %w: %s", err, strings.TrimSpace(string(b)))
+	}
+	var loaded, active bool
+	for _, line := range strings.Split(string(b), "\n") {
+		switch strings.TrimSpace(line) {
+		case "LoadState=loaded":
+			loaded = true
+		case "ActiveState=active":
+			active = true
+		}
+	}
+	state.Running = loaded && active
+	return state, nil
+}
 func runAsService(config string) error {
 	stop := make(chan struct{})
 	var notifyErr error

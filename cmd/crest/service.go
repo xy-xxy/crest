@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 )
@@ -20,6 +21,14 @@ type serviceSpec struct {
 	WorkingDirectory string   `json:"working_directory"`
 	AutoStart        bool     `json:"auto_start"`
 }
+
+// serviceState is what an upgrade needs to know about the registered service.
+// Executable and Config are empty when the registration does not reveal them.
+type serviceState struct {
+	Running    bool
+	Executable string
+	Config     string
+}
 type serviceManager interface {
 	Install(serviceSpec) error
 	Uninstall() error
@@ -27,11 +36,16 @@ type serviceManager interface {
 	Stop() error
 	Restart() error
 	Status() (string, error)
+	// Inspect returns the zero state when the service is not installed.
+	Inspect() (serviceState, error)
 }
 
 func dispatchServiceCommand(args []string, out io.Writer) (bool, error) {
 	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
 		return false, nil
+	}
+	if args[0] == "upgrade" {
+		return true, runUpgradeCommand(args[1:], out)
 	}
 	return true, executeServiceCommand(args, out, newServiceManager(), prepareService, runAsService)
 }
@@ -40,7 +54,7 @@ func executeServiceCommand(args []string, out io.Writer, manager serviceManager,
 	switch action {
 	case "install", "uninstall", "start", "stop", "restart", "status", "run-service":
 	default:
-		return fmt.Errorf("unknown command %q (use install, uninstall, start, stop, restart or status)", action)
+		return fmt.Errorf("unknown command %q (use install, uninstall, start, stop, restart, status or upgrade)", action)
 	}
 	fs := flag.NewFlagSet("crest "+action, flag.ContinueOnError)
 	fs.SetOutput(out)
@@ -127,15 +141,20 @@ func prepareService(config string) (serviceSpec, error) {
 	if _, err = loadConfig(resolved); err != nil {
 		return serviceSpec{}, fmt.Errorf("invalid service configuration: %w", err)
 	}
-	exe, err := os.Executable()
-	if err != nil {
-		return serviceSpec{}, err
-	}
-	exe, err = filepath.EvalSymlinks(exe)
+	exe, err := currentExecutable()
 	if err != nil {
 		return serviceSpec{}, err
 	}
 	return makeServiceSpec(exe, resolved)
+}
+
+// currentExecutable is the real path of the running binary, symlinks resolved.
+func currentExecutable() (string, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	return filepath.EvalSymlinks(exe)
 }
 func makeServiceSpec(exe, config string) (serviceSpec, error) {
 	if !filepath.IsAbs(exe) || !filepath.IsAbs(config) {
@@ -185,4 +204,105 @@ TimeoutStopSec=15s
 [Install]
 WantedBy=multi-user.target
 `, strings.ReplaceAll(s.WorkingDirectory, "%", "%%"), strings.Join(args, " "), systemdQuote(s.Executable, false), systemdQuote(s.Arguments[len(s.Arguments)-1], true))
+}
+
+// parseSystemdUnit extracts the executable and the -c configuration path from
+// a unit's ExecStart. It undoes systemdQuote and also accepts the unquoted
+// form of hand-written units; a relative -c is resolved against
+// WorkingDirectory. Unit paths are always Unix paths, hence path and not
+// path/filepath.
+func parseSystemdUnit(unit string) (executable, config string) {
+	var section, workDir string
+	var args []string
+	for _, line := range strings.Split(strings.ReplaceAll(unit, "\\\n", " "), "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "[") {
+			section = line
+			continue
+		}
+		key, value, ok := strings.Cut(line, "=")
+		if !ok || section != "[Service]" {
+			continue
+		}
+		value = strings.TrimSpace(value)
+		switch strings.TrimSpace(key) {
+		case "WorkingDirectory":
+			workDir = strings.ReplaceAll(value, "%%", "%")
+		case "ExecStart":
+			args = splitSystemdCommand(value)
+		}
+	}
+	if len(args) == 0 {
+		return "", ""
+	}
+	config = configArgument(args[1:])
+	if config != "" && !path.IsAbs(config) {
+		if !path.IsAbs(workDir) {
+			config = ""
+		} else {
+			config = path.Join(workDir, config)
+		}
+	}
+	return strings.TrimLeft(args[0], "@-:+!|"), config
+}
+
+// splitSystemdCommand splits an Exec* value into arguments: quotes group,
+// backslash escapes the next character, %% is a percent sign and, except in
+// the executable path, $$ is a dollar sign.
+func splitSystemdCommand(s string) []string {
+	var args []string
+	var b strings.Builder
+	var quote byte
+	inWord := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c == '\\' && i+1 < len(s):
+			i++
+			b.WriteByte(s[i])
+			inWord = true
+		case quote != 0 && c == quote:
+			quote = 0
+		case quote == 0 && (c == '"' || c == '\''):
+			quote = c
+			inWord = true
+		case quote == 0 && (c == ' ' || c == '\t'):
+			if inWord {
+				args = append(args, b.String())
+				b.Reset()
+				inWord = false
+			}
+		default:
+			if i+1 < len(s) && s[i+1] == c && (c == '%' || c == '$' && len(args) > 0) {
+				i++
+			}
+			b.WriteByte(c)
+			inWord = true
+		}
+	}
+	if inWord {
+		args = append(args, b.String())
+	}
+	return args
+}
+
+// configArgument returns the value of the -c flag in a crest command line. Like
+// the flag package it lets the last of several win and takes the argument after
+// -c as its value, whatever that looks like. A final -c without a value, with
+// which crest does not start, yields "".
+func configArgument(args []string) string {
+	config := ""
+	for i := 0; i < len(args); i++ {
+		switch a := args[i]; {
+		case a == "-c" || a == "--c":
+			i++
+			if i == len(args) {
+				return ""
+			}
+			config = args[i]
+		case strings.HasPrefix(a, "-c="), strings.HasPrefix(a, "--c="):
+			_, config, _ = strings.Cut(a, "=")
+		}
+	}
+	return config
 }

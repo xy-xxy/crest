@@ -16,5 +16,8 @@ func (unsupportedServiceManager) Start() error              { return serviceUnsu
 func (unsupportedServiceManager) Stop() error               { return serviceUnsupported() }
 func (unsupportedServiceManager) Restart() error            { return serviceUnsupported() }
 func (unsupportedServiceManager) Status() (string, error)   { return "", serviceUnsupported() }
-func runAsService(string) error                             { return serviceUnsupported() }
-func serviceWorkingDirectory(string) error                  { return nil }
+func (unsupportedServiceManager) Inspect() (serviceState, error) {
+	return serviceState{}, nil
+}
+func runAsService(string) error            { return serviceUnsupported() }
+func serviceWorkingDirectory(string) error { return nil }

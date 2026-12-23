@@ -155,6 +155,36 @@ func (windowsServiceManager) Status() (string, error) {
 	}
 	return text, err
 }
+func (windowsServiceManager) Inspect() (serviceState, error) {
+	var state serviceState
+	err := withWindowsService(windows.SERVICE_QUERY_STATUS|windows.SERVICE_QUERY_CONFIG, func(s *mgr.Service) error {
+		st, err := s.Query()
+		if err != nil {
+			return err
+		}
+		state.Running = st.State == svc.Running
+		cfg, err := s.Config()
+		if err != nil {
+			return err
+		}
+		args, err := windows.DecomposeCommandLine(cfg.BinaryPathName)
+		if err != nil {
+			return err
+		}
+		if len(args) > 0 {
+			state.Executable = args[0]
+			// A relative path would depend on the service's own directory.
+			if config := configArgument(args[1:]); filepath.IsAbs(config) {
+				state.Config = config
+			}
+		}
+		return nil
+	})
+	if errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
+		return serviceState{}, nil
+	}
+	return state, err
+}
 
 func runAsService(config string) error {
 	managed, err := svc.IsWindowsService()

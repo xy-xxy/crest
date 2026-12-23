@@ -4,6 +4,32 @@ A drop-in nginx alternative written in Go: single binary, zero runtime
 dependencies, natively compatible with `nginx.conf`, plus a cleaner YAML config
 format and a built-in browser admin console.
 
+## v1.6.0 — 2026-12-23
+
+- Added `crest upgrade` for in-place self-updates from GitHub Releases, supporting
+  `--check` (compare versions without downloading or modifying files), `--version
+  <tag>` (install a specific release), `--force` (reinstall or downgrade),
+  `--no-restart` (replace the binary without restarting the system service), and
+  `-c <path>` (validate a specific configuration file before installing).
+- Automatic platform and Windows 7 target selection across `linux/amd64`,
+  `linux/arm64`, `windows/386` (`crest-win7-386.exe`), and `windows/amd64` (keeps
+  Go 1.20 builds and Windows versions older than Windows 10 on
+  `crest-win7-amd64.exe` so Win7 / Server 2008 R2 installations never download an
+  incompatible modern-Go binary).
+- Mandatory cryptographic verification and pre-flight self-tests: blocks HTTPS-to-HTTP
+  redirect downgrades, verifies `SHA256SUMS.txt` size and SHA-256 digest before
+  touching the installed executable, and runs `<new_binary> -v` plus `<new_binary>
+  -t -c <config>` (preferring `-c` from the registered system service, then default
+  config discovery) so incompatible configs abort cleanly before replacement.
+- Safe live replacement, service restart, and automatic rollback: preserves
+  restricted Unix permissions (such as `0750`/`0700`) via atomic rename; on Windows,
+  renames the running `.exe` aside to `.bak` (falling back to a timestamped backup
+  if `.bak` is still held open) with brief antivirus-lock retries. When the system
+  service (`systemd` or Windows SCM) registered to the upgraded executable is
+  running, `crest upgrade` restarts it automatically and rolls back to `.bak` if
+  the new binary fails to start. (Note: `v1.5.0` and earlier do not include
+  `upgrade`; update manually once to `v1.6.0`.)
+
 ## v1.5.0 — 2026-12-23
 
 - Added a built-in Crest branded HTML error page: self-contained HTML5 with

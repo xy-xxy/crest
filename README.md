@@ -4,12 +4,12 @@
 </tr></table>
 
 ![Go](https://img.shields.io/badge/Go-1.20%2B-00ADD8?logo=go&logoColor=white)
-![Version](https://img.shields.io/badge/version-v1.5.0-17a2c6)
+![Version](https://img.shields.io/badge/version-v1.6.0-17a2c6)
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20(amd64%2Farm64)-555)
 ![Tests](https://img.shields.io/badge/tests-9%20packages%20passing-brightgreen)
 ![Config](https://img.shields.io/badge/config-nginx.conf%20%2B%20YAML-17a2c6)
 
-> Release notes: [English](RELEASE_NOTES_EN.md) · [中文](RELEASE_NOTES_CN.md) — current version **v1.5.0**
+> Release notes: [English](RELEASE_NOTES_EN.md) · [中文](RELEASE_NOTES_CN.md) — current version **v1.6.0**
 
 crest is a single-binary, zero-dependency web server and reverse proxy. It runs
 your existing `nginx.conf` as-is, adds a cleaner native YAML format, and ships a
@@ -37,6 +37,7 @@ Both parse to the exact same internal structure, so they are functionally equiva
 - [Runtime logs](#runtime-logs)
 - [Ops commands](#ops-commands)
 - [Install as a system service](#install-as-a-system-service)
+- [Self-upgrade](#self-upgrade)
 - [Admin console](#admin-console)
 - [Linux deployment](#linux-deployment)
 - [nginx-aligned semantics](#nginx-aligned-semantics)
@@ -247,6 +248,48 @@ remains available, and systemd also supports `systemctl reload crest`.
 `status` queries the OS service; `-s status` queries crest's runtime control API.
 Uninstalling leaves the executable, configuration, logs and application files in
 place. Service registration is not implemented on macOS or non-systemd Linux.
+
+## Self-upgrade
+
+`crest upgrade` replaces the running binary with a release from
+[GitHub Releases](https://github.com/xy-xxy/crest/releases) and restarts the
+system service if it is running. Use `sudo` or an Administrator terminal when
+the installation directory or the service requires it. v1.5.0 and earlier do not
+have this command: replace those by hand once, and note that downgrading to one
+of them removes it again.
+
+```sh
+crest upgrade --check             # compare versions only; changes nothing
+sudo crest upgrade                # install the latest release
+sudo crest upgrade --version 1.5.0          # a specific release (v1.5.0 works too)
+sudo crest upgrade --version 1.4.2 --force  # downgrade, or reinstall the same version
+sudo crest upgrade --no-restart   # replace the binary, restart later with 'crest restart'
+sudo crest upgrade -c /etc/crest/crest.yml  # config the new version must accept
+```
+
+Nothing is replaced until the new binary has passed every check:
+
+1. Its size and SHA-256 match the release's `SHA256SUMS.txt`. A release without
+   that file, or without an entry for the binary, is refused.
+2. It starts on this machine and reports the expected version (`-v`).
+3. It accepts your configuration (`-t`): the `-c` file if given, otherwise the
+   one the system service is registered with, otherwise the usual config
+   discovery. Without any configuration file this step is skipped.
+
+The previous binary is kept next to the new one as `<executable>.bak` (on
+Windows `<executable>.bak.<version>-<time>` if the `.bak` is still running). If
+the service does not restart with the new version, the previous binary is put
+back and the service started again; the command then exits with an error.
+
+- Prebuilt binaries exist for Linux amd64/arm64 and Windows amd64/386. On other
+  platforms only `--check` works; build from source to upgrade.
+- On 64-bit Windows, a Win7 build and any Windows before 10 get
+  `crest-win7-amd64.exe`; everything else gets `crest.exe`.
+- A crest that is not running as the system service (foreground, double-click,
+  another supervisor) keeps running the old version until you restart it. A
+  service registered with a different executable is not restarted either.
+- `HTTPS_PROXY` / `NO_PROXY` are honored. `sudo` may drop them; use `sudo -E`.
+- On Linux, file capabilities (`setcap`) are not carried over to the new binary.
 
 ## Admin console
 
@@ -522,7 +565,7 @@ By default the script uses
 `WIN7_GOROOT=/path/to/go1.20.14 ./build.sh` to use another installation.
 The other three targets continue using `go` from PATH. No global SDK settings
 are changed; a missing or incorrect Win7 SDK stops the script before building.
-Build outputs default to `dist/`. Use `OUTPUT_DIR=dist/v1.5.0 ./build.sh` for
+Build outputs default to `dist/`. Use `OUTPUT_DIR=dist/v1.6.0 ./build.sh` for
 a versioned directory. Download packaged binaries from
 [GitHub Releases](https://github.com/xy-xxy/crest/releases); release binaries
 and checksums are no longer tracked at the repository root.

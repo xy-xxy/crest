@@ -1078,9 +1078,8 @@ http:
 	}
 }
 
-// buildCrestExe compiles the current package with the test toolchain.
-func buildCrestExe(t *testing.T, exeDir string) string {
-	t.Helper()
+// testGoBin is the go command of the toolchain that built this test.
+func testGoBin() string {
 	goBin := filepath.Join(runtime.GOROOT(), "bin", "go")
 	if runtime.GOOS == "windows" {
 		goBin += ".exe"
@@ -1088,7 +1087,12 @@ func buildCrestExe(t *testing.T, exeDir string) string {
 	if _, err := os.Stat(goBin); err != nil {
 		goBin = "go"
 	}
+	return goBin
+}
 
+// buildCrestExe compiles the current package with the test toolchain.
+func buildCrestExe(t *testing.T, exeDir string) string {
+	t.Helper()
 	if err := os.MkdirAll(exeDir, 0755); err != nil {
 		t.Fatal(err)
 	}
@@ -1098,7 +1102,7 @@ func buildCrestExe(t *testing.T, exeDir string) string {
 	}
 	exePath := filepath.Join(exeDir, exeName)
 
-	buildCmd := exec.Command(goBin, "build", "-o", exePath, ".")
+	buildCmd := exec.Command(testGoBin(), "build", "-o", exePath, ".")
 	if out, err := buildCmd.CombinedOutput(); err != nil {
 		t.Fatalf("go build crest failed: %v\n%s", err, out)
 	}

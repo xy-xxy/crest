@@ -33,6 +33,10 @@ func (m *fakeServiceManager) Status() (string, error) {
 	m.calls = append(m.calls, "status")
 	return "running", m.err
 }
+func (m *fakeServiceManager) Inspect() (serviceState, error) {
+	m.calls = append(m.calls, "inspect")
+	return serviceState{Running: true}, m.err
+}
 
 func TestServiceCommandInstall(t *testing.T) {
 	exe := filepath.Join(t.TempDir(), "Crest App", "crest")
@@ -104,6 +108,79 @@ func TestSystemdEscaping(t *testing.T) {
 		t.Fatal("accepted control-character path")
 	}
 }
+
+func TestSystemdServiceCommandPaths(t *testing.T) {
+	const exe, conf = "/opt/crest/crest", "/opt/crest/crest.yml"
+	for _, tc := range []struct {
+		name, command, executable, config string
+	}{
+		{"installed", `"/opt/my crest/crest" "run-service" "-c" "/opt/my crest/crest.yml"`,
+			"/opt/my crest/crest", "/opt/my crest/crest.yml"},
+		{"escaped", `"/opt/100%%/crest" "run-service" "-c" "/opt/my crest/\"%%n\"-$$HOME.yml"`,
+			"/opt/100%/crest", `/opt/my crest/"%n"-$HOME.yml`},
+		{"plain", `/opt/crest/crest -c /opt/crest/crest.yml`, exe, conf},
+		{"equals", `/opt/crest/crest -c=/opt/crest/crest.yml`, exe, conf},
+		{"argv zero", `@/opt/crest/crest crest run-service -c /opt/crest/crest.yml`, exe, conf},
+		{"continued", `-@/opt/crest/crest crest \
+  run-service -c \
+  "/opt/crest/crest.yml"`, exe, conf},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			unit := "[Service]\nExecStart=" + tc.command + "\nExecReload=/other -c /other.yml\n"
+			gotExe, gotConf := parseSystemdUnit(unit)
+			if gotExe != tc.executable || gotConf != tc.config {
+				t.Fatalf("got (%q, %q), want (%q, %q)", gotExe, gotConf, tc.executable, tc.config)
+			}
+		})
+	}
+}
+
+func TestServiceConfigArgumentMatchesRunService(t *testing.T) {
+	dir := t.TempDir()
+	first, last := filepath.Join(dir, "default.yml"), filepath.Join(dir, "site config.yml")
+	// A hand-written registration can append an override to the default
+	// flags. Inspect must select the same file the service actually opens.
+	for _, args := range [][]string{
+		{"run-service", "-c", first, "-c=" + last},
+		{"run-service", "--c=" + first, "-c", last},
+	} {
+		var startedWith string
+		err := executeServiceCommand(args, &bytes.Buffer{}, nil, nil, func(config string) error {
+			startedWith = config
+			return nil
+		})
+		if err != nil || startedWith != last {
+			t.Fatalf("run-service selected %q, err = %v", startedWith, err)
+		}
+		if got := configArgument(args); got != startedWith {
+			t.Errorf("Inspect selected %q but %q starts with %q", got, args, startedWith)
+		}
+	}
+}
+
+func TestConfigArgument(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{nil, ""},
+		{[]string{"run-service"}, ""},
+		{[]string{"-c", "a.yml", "-c", "b.yml", "--c=c.yml"}, "c.yml"},
+		{[]string{"-c=a=b.yml"}, "a=b.yml"},
+		// the argument after -c is its value even if it looks like a flag
+		{[]string{"-c", "-c=a.yml"}, "-c=a.yml"},
+		{[]string{"-c", "a.yml", "-c", "-c"}, "-c"},
+		// crest does not start with these, so no earlier value is in effect
+		{[]string{"-c", "a.yml", "-c"}, ""},
+		{[]string{"-c", "a.yml", "-c="}, ""},
+		{[]string{"-check", "-config=x"}, ""},
+	} {
+		if got := configArgument(tc.args); got != tc.want {
+			t.Errorf("configArgument(%q) = %q, want %q", tc.args, got, tc.want)
+		}
+	}
+}
+
 func TestPrepareServiceInvalidConfig(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "crest.yml")
 	if err := os.WriteFile(p, []byte("http: [invalid"), 0600); err != nil {

@@ -27,7 +27,7 @@ import (
 	"crest/internal/server"
 )
 
-const version = "1.5.0"
+const version = "1.6.0"
 
 func main() {
 	if handled, err := dispatchServiceCommand(os.Args[1:], os.Stdout); handled {
@@ -44,7 +44,7 @@ func main() {
 	showVersion := flag.Bool("v", false, "print version and exit")
 	sigCmd := flag.String("s", "", "send signal to a running crest: reload, reopen, stop, status, ui")
 	flag.Usage = func() {
-		fmt.Fprintln(flag.CommandLine.Output(), "Usage: crest [options] | crest install|uninstall|start|stop|restart|status")
+		fmt.Fprintln(flag.CommandLine.Output(), "Usage: crest [options] | crest install|uninstall|start|stop|restart|status|upgrade")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
