@@ -819,6 +819,7 @@ func (i *Instance) buildHandler(loc *config.Location, sv *config.Server, pools m
 		opts := handler.ProxyOptions{
 			Prefix: prefix, Headers: headers, Cookies: cookies,
 			Redirects: redirects, HideHeaders: loc.HideHeaders, PassHeaders: loc.PassHeaders,
+			NormalizePath: normalizeMatchPath,
 		}
 		// upstream keepalive → backend idle-connection pool size
 		if u, err := url.Parse(loc.ProxyPass); err == nil && u.Port() == "" {

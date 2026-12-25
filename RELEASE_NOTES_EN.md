@@ -4,6 +4,29 @@ A drop-in nginx alternative written in Go: single binary, zero runtime
 dependencies, natively compatible with `nginx.conf`, plus a cleaner YAML config
 format and a built-in browser admin console.
 
+## v1.6.1 — 2026-12-25
+
+- Fixed nil-pointer panics and silent entry drops when parsing `null` / empty YAML
+  config entries (`null`, `~`, or bare `-` items): empty entries in
+  `http.upstreams`, `http.servers`, `server.locations`, `stream.upstreams`,
+  `stream.servers`, `access`, `add_headers`, `proxy_redirect`, and
+  `proxy_cookie_path` — as well as ambiguous `access` items setting both `allow`
+  and `deny` — are now rejected with explicit location-specific validation errors,
+  preventing admin-editor validation panics and accidental ACL weakening.
+- Normalized request paths before `location` selection and default `/actuator`
+  protection: backslashes (`\`) are treated as `/`, repeated slashes merge, `.` and
+  `..` dot segments are resolved, and directory trailing slashes are preserved, so
+  variant spellings such as `//admin/panel`, `/%5Cadmin/panel`,
+  `/a/../admin/panel`, `/%5Cactuator/env`, and `/%5Cactuator/../public` can no
+  longer bypass `location` rules or Actuator blocking.
+- Aligned `proxy_pass` and static directory redirect boundaries with normalized
+  matching: `proxy_pass` with a URI strips prefixes matched via normalization and
+  forwards the normalized path whenever the request contains `..` segments so an
+  upstream cannot resolve outside the matched `location` (preserving raw URIs and
+  original access-log request lines otherwise); static directory `301` trailing-slash
+  redirects now clean leading multi-slashes and backslashes (`GET //docs` redirects
+  to `/docs/` instead of protocol-relative `//docs/`).
+
 ## v1.6.0 — 2026-12-23
 
 - Added `crest upgrade` for in-place self-updates from GitHub Releases, supporting

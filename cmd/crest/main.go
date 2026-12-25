@@ -27,7 +27,7 @@ import (
 	"crest/internal/server"
 )
 
-const version = "1.6.0"
+const version = "1.6.1"
 
 func main() {
 	if handled, err := dispatchServiceCommand(os.Args[1:], os.Stdout); handled {

@@ -4,12 +4,12 @@
 </tr></table>
 
 ![Go](https://img.shields.io/badge/Go-1.20%2B-00ADD8?logo=go&logoColor=white)
-![Version](https://img.shields.io/badge/version-v1.6.0-17a2c6)
+![Version](https://img.shields.io/badge/version-v1.6.1-17a2c6)
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20(amd64%2Farm64)-555)
 ![Tests](https://img.shields.io/badge/tests-9%20packages%20passing-brightgreen)
 ![Config](https://img.shields.io/badge/config-nginx.conf%20%2B%20YAML-17a2c6)
 
-> Release notes: [English](RELEASE_NOTES_EN.md) · [中文](RELEASE_NOTES_CN.md) — current version **v1.6.0**
+> Release notes: [English](RELEASE_NOTES_EN.md) · [中文](RELEASE_NOTES_CN.md) — current version **v1.6.1**
 
 crest is a single-binary, zero-dependency web server and reverse proxy. It runs
 your existing `nginx.conf` as-is, adds a cleaner native YAML format, and ships a
@@ -377,12 +377,19 @@ same address; hostnames are compared as written, so changing `localhost:80` to
 ## nginx-aligned semantics
 
 - **location matching**: `=` exact → `^~` prefix short-circuit → `~`/`~*` regex
-  in config order → longest plain prefix
+  in config order → longest plain prefix. Locations are compared with the decoded,
+  normalized path: `\` counts as `/`, repeated slashes merge, `.` and `..` are
+  resolved and a trailing slash is kept, so `//admin/x`, `/%5Cadmin/x` and
+  `/a/../admin/x` all match `location /admin/`. A prefix or `=`
+  location written with `//` or `\` therefore never matches. `rewrite` patterns,
+  `$uri` and the access log still see the path as sent
 - **server_name matching**: exact → `*.example.com` (longest) → `www.*` (longest)
   → `~regex` → default server
 - **root vs alias**: `root` appends the full URI, `alias` replaces the location prefix
 - **proxy_pass**: with a URI it replaces the location prefix (`/api/x` +
-  `http://b/v1/` → `/v1/x`); without one it passes the original URI through;
+  `http://b/v1/` → `/v1/x`); without one it passes the original URI through.
+  Either way a path with a `..` segment is sent normalized, so the upstream
+  cannot resolve it to something outside the matched location;
   default `Host: $proxy_host`, and injects `X-Real-IP` / `X-Forwarded-For` /
   `X-Forwarded-Proto`
 - **real client IP**: behind a load balancer or CDN, `set_real_ip_from` lists the
@@ -475,8 +482,9 @@ same address; hostnames are compared as written, so changing `localhost:80` to
   own headers shadow server/http)
 - **allow / deny**: IP / CIDR / `all` access control, first match wins
 - **Actuator protection**: HTTP listeners automatically return `403 Forbidden`
-  for decoded request paths matching `(?i)(^|/)actuator([/;]|$)`, without an
-  extra location rule. It applies to every method and virtual host, before
+  for decoded request paths matching `(?i)(^|/)actuator([/;]|$)`, as sent or
+  normalized as for location matching (`/%5Cactuator/env`), without an extra
+  location rule. It applies to every method and virtual host, before
   location selection, and is checked again after internal URI changes.
   Exact/priority locations and custom error pages cannot override the denial;
   denied requests still count in statistics and access logs. `/actuators` and
@@ -565,7 +573,7 @@ By default the script uses
 `WIN7_GOROOT=/path/to/go1.20.14 ./build.sh` to use another installation.
 The other three targets continue using `go` from PATH. No global SDK settings
 are changed; a missing or incorrect Win7 SDK stops the script before building.
-Build outputs default to `dist/`. Use `OUTPUT_DIR=dist/v1.6.0 ./build.sh` for
+Build outputs default to `dist/`. Use `OUTPUT_DIR=dist/v1.6.1 ./build.sh` for
 a versioned directory. Download packaged binaries from
 [GitHub Releases](https://github.com/xy-xxy/crest/releases); release binaries
 and checksums are no longer tracked at the repository root.

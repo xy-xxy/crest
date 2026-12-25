@@ -4,6 +4,7 @@ import (
 	"io"
 	"net/http"
 	"regexp"
+	"strings"
 )
 
 var actuatorPath = regexp.MustCompile(`(?i)(^|/)actuator([/;]|$)`)
@@ -18,11 +19,23 @@ func resolveBlockActuator(global, server *bool) bool {
 	return true
 }
 
+// isActuatorPath checks the decoded path, with "\" taken as "/", both before and
+// after dot segments are resolved. The normalized form alone would pass
+// "/actuator/../x", which a proxied backend may resolve differently than crest.
+func isActuatorPath(p string) bool {
+	p = strings.ReplaceAll(p, `\`, "/")
+	if actuatorPath.MatchString(p) {
+		return true
+	}
+	clean := normalizeMatchPath(p)
+	return clean != p && actuatorPath.MatchString(clean)
+}
+
 // blockActuator checks the decoded URL path, including after internal rewrites.
 // It runs before location handlers so exact routes and proxy caches cannot
 // override the default protection.
 func blockActuator(w http.ResponseWriter, r *http.Request) bool {
-	if !actuatorPath.MatchString(r.URL.Path) {
+	if !isActuatorPath(r.URL.Path) {
 		return false
 	}
 	// A security denial must not invoke a configured error_page handler, which

@@ -2,6 +2,22 @@
 
 本项目遵循语义化版本。
 
+## v1.6.1 — 2026-12-25
+
+- 修复 YAML 配置解析空节点（`null`、`~` 或空列表项 `-`）时的空指针 panic 与空条目静默忽略问题：
+  `http.upstreams`、`http.servers`、`server.locations`、`stream.upstreams`、`stream.servers`
+  以及 `access`、`add_headers`、`proxy_redirect`、`proxy_cookie_path` 中出现空条目，或同一
+  `access` 规则同时配置 `allow` 与 `deny` 时，现均返回指明位置的明确配置错误，防止管理台在
+  线编辑校验触发进程崩溃或注释规则后静默放宽访问控制。
+- 修复 `location` 路由匹配与默认 `/actuator` 安全拦截前的路径归一化问题：匹配前统一将反斜杠
+  `\` 折算为 `/`、合并重复斜杠 `//`、解析 `.` 与 `..` 点段并保留目录尾斜杠语义，防止通过
+  `//admin/panel`、`/%5Cadmin/panel`、`/a/../admin/panel` 或 `/%5Cactuator/env`、
+  `/%5Cactuator/../public` 等变体路径绕过 `location` 访问控制与 Actuator 默认保护。
+- 对齐 `proxy_pass` 与静态目录重定向的路径安全边界：`proxy_pass` 带 URI 时支持剥离经归一化命
+  中的前缀，并对含 `..` 段的请求转发归一化路径防止上游解析越出所匹配的 `location`（其余无
+  `..` 请求与访问日志仍保持原始请求 URI）；静态目录 `301` 补尾斜杠重定向统一清理前导多斜杠与
+  反斜杠（如 `GET //docs` 重定向至 `/docs/` 而非 `//docs/`），消除协议相对 URL 错误跳转风险。
+
 ## v1.6.0 — 2026-12-23
 
 - 新增 `crest upgrade` 在线自更新子命令：支持直接从 GitHub Releases 检查并升级自身（支持

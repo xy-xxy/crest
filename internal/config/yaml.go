@@ -52,29 +52,29 @@ type yamlErrorLog struct {
 
 // yamlCommon holds directives valid at http, server and location scope.
 type yamlCommon struct {
-	Root                 string       `yaml:"root"`
-	Index                []string     `yaml:"index"`
-	Gzip                 *yamlGzip    `yaml:"gzip"`
-	AddHeaders           []yamlHeader `yaml:"add_headers"`
-	Access               []yamlAccess `yaml:"access"`
-	Auth                 *yamlAuth    `yaml:"auth_basic"`
-	Autoindex            *bool        `yaml:"autoindex"`
-	ClientMaxBodySize    string       `yaml:"client_max_body_size"`
-	ProxyConnectTimeout  string       `yaml:"proxy_connect_timeout"`
-	ProxyReadTimeout     string       `yaml:"proxy_read_timeout"`
-	ProxySendTimeout     string       `yaml:"proxy_send_timeout"`
-	Expires              string       `yaml:"expires"`
-	LimitRate            string       `yaml:"limit_rate"`
-	LimitRateAfter       string       `yaml:"limit_rate_after"`
-	GzipStatic           *bool        `yaml:"gzip_static"`
-	ProxySSLVerify       *bool        `yaml:"proxy_ssl_verify"`
-	ProxyInterceptErrors *bool        `yaml:"proxy_intercept_errors"`
-	ProxyBuffering       *bool        `yaml:"proxy_buffering"`
-	ProxyBuffers         *yamlBuffers `yaml:"proxy_buffers"`
-	ProxyMaxTempFile     string       `yaml:"proxy_max_temp_file_size"`
-	SetRealIPFrom        []string     `yaml:"set_real_ip_from"`
-	RealIPHeader         string       `yaml:"real_ip_header"`
-	RealIPRecursive      *bool        `yaml:"real_ip_recursive"`
+	Root                 string        `yaml:"root"`
+	Index                []string      `yaml:"index"`
+	Gzip                 *yamlGzip     `yaml:"gzip"`
+	AddHeaders           []*yamlHeader `yaml:"add_headers"`
+	Access               []*yamlAccess `yaml:"access"`
+	Auth                 *yamlAuth     `yaml:"auth_basic"`
+	Autoindex            *bool         `yaml:"autoindex"`
+	ClientMaxBodySize    string        `yaml:"client_max_body_size"`
+	ProxyConnectTimeout  string        `yaml:"proxy_connect_timeout"`
+	ProxyReadTimeout     string        `yaml:"proxy_read_timeout"`
+	ProxySendTimeout     string        `yaml:"proxy_send_timeout"`
+	Expires              string        `yaml:"expires"`
+	LimitRate            string        `yaml:"limit_rate"`
+	LimitRateAfter       string        `yaml:"limit_rate_after"`
+	GzipStatic           *bool         `yaml:"gzip_static"`
+	ProxySSLVerify       *bool         `yaml:"proxy_ssl_verify"`
+	ProxyInterceptErrors *bool         `yaml:"proxy_intercept_errors"`
+	ProxyBuffering       *bool         `yaml:"proxy_buffering"`
+	ProxyBuffers         *yamlBuffers  `yaml:"proxy_buffers"`
+	ProxyMaxTempFile     string        `yaml:"proxy_max_temp_file_size"`
+	SetRealIPFrom        []string      `yaml:"set_real_ip_from"`
+	RealIPHeader         string        `yaml:"real_ip_header"`
+	RealIPRecursive      *bool         `yaml:"real_ip_recursive"`
 }
 
 type yamlHTTP struct {
@@ -275,23 +275,23 @@ type yamlLimitConn struct {
 
 type yamlLocation struct {
 	yamlCommon    `yaml:",inline"`
-	Path          string              `yaml:"path"`
-	Match         string              `yaml:"match"` // exact | prefix | regex | regex_i | prefix_priority
-	Alias         string              `yaml:"alias"`
-	ProxyPass     string              `yaml:"proxy_pass"`
-	ProxySetHead  map[string]string   `yaml:"proxy_set_header"`
-	ProxyCookie   []yamlCookiePath    `yaml:"proxy_cookie_path"`
-	Return        *yamlReturn         `yaml:"return"`
-	Rewrites      yamlRewriteList     `yaml:"rewrites"`
-	TryFiles      []string            `yaml:"try_files"`
-	ProxyCache    string              `yaml:"proxy_cache"`
-	CacheValid    []yamlCacheValid    `yaml:"proxy_cache_valid"`
-	LimitReq      *yamlLimitReq       `yaml:"limit_req"`
-	LimitConn     *yamlLimitConn      `yaml:"limit_conn"`
-	ProxyRedirect []yamlProxyRedirect `yaml:"proxy_redirect"`
-	HideHeaders   []string            `yaml:"proxy_hide_header"`
-	PassHeaders   []string            `yaml:"proxy_pass_header"`
-	ValidReferers []string            `yaml:"valid_referers"`
+	Path          string               `yaml:"path"`
+	Match         string               `yaml:"match"` // exact | prefix | regex | regex_i | prefix_priority
+	Alias         string               `yaml:"alias"`
+	ProxyPass     string               `yaml:"proxy_pass"`
+	ProxySetHead  map[string]string    `yaml:"proxy_set_header"`
+	ProxyCookie   []*yamlCookiePath    `yaml:"proxy_cookie_path"`
+	Return        *yamlReturn          `yaml:"return"`
+	Rewrites      yamlRewriteList      `yaml:"rewrites"`
+	TryFiles      []string             `yaml:"try_files"`
+	ProxyCache    string               `yaml:"proxy_cache"`
+	CacheValid    []yamlCacheValid     `yaml:"proxy_cache_valid"`
+	LimitReq      *yamlLimitReq        `yaml:"limit_req"`
+	LimitConn     *yamlLimitConn       `yaml:"limit_conn"`
+	ProxyRedirect []*yamlProxyRedirect `yaml:"proxy_redirect"`
+	HideHeaders   []string             `yaml:"proxy_hide_header"`
+	PassHeaders   []string             `yaml:"proxy_pass_header"`
+	ValidReferers []string             `yaml:"valid_referers"`
 }
 
 // yamlProxyRedirect accepts "off" / "default" scalars or {from, to} mappings.
@@ -346,6 +346,15 @@ type yamlStreamServer struct {
 }
 
 // ---- conversion to *Config ------------------------------------------------
+
+// nullEntryError reports a list or map entry without a value ("- ", "null",
+// "~"). yaml.v3 leaves a nil pointer for it in the []*T and map[string]*T
+// fields, so every loop over one of those must check before converting. From a
+// []T field it drops the entry unseen, so a list whose entries must not go
+// missing has to be a []*T.
+func nullEntryError(entry string) error {
+	return fmt.Errorf("%s is empty (null): fill it in or remove it", entry)
+}
 
 func (y *yamlRoot) toConfig() (*Config, error) {
 	cfg := &Config{}
@@ -420,6 +429,9 @@ func (yh *yamlHTTP) convert(cfg *Config) (*HTTP, error) {
 		h.SSLProtocols = yh.SSLProtocols
 	}
 	for name, yu := range yh.Upstreams {
+		if yu == nil {
+			return nil, nullEntryError(fmt.Sprintf("http.upstreams %q", name))
+		}
 		up, err := yu.convert(name)
 		if err != nil {
 			return nil, err
@@ -449,8 +461,11 @@ func (yh *yamlHTTP) convert(cfg *Config) (*HTTP, error) {
 		}
 		h.Maps = append(h.Maps, m)
 	}
-	for _, ys := range yh.Servers {
-		s, err := ys.convert()
+	for i, ys := range yh.Servers {
+		if ys == nil {
+			return nil, nullEntryError(fmt.Sprintf("http.servers[%d]", i))
+		}
+		s, err := ys.convert(i)
 		if err != nil {
 			return nil, err
 		}
@@ -462,7 +477,8 @@ func (yh *yamlHTTP) convert(cfg *Config) (*HTTP, error) {
 	return h, nil
 }
 
-func (ys *yamlServer) convert() (*Server, error) {
+// convert takes the server's index in http.servers for error messages.
+func (ys *yamlServer) convert(idx int) (*Server, error) {
 	s := &Server{ServerNames: ys.ServerName, SSLCert: ys.SSLCert, SSLKey: ys.SSLKey, ProxyCache: ys.ProxyCache, ValidReferers: ys.ValidReferers}
 	for _, l := range ys.Listen {
 		addr, err := normalizeListenAddr(l.Address)
@@ -519,7 +535,10 @@ func (ys *yamlServer) convert() (*Server, error) {
 	if ys.LimitConn != nil {
 		s.LimitConn = &LimitConnUse{Zone: ys.LimitConn.Zone, Max: ys.LimitConn.Max}
 	}
-	for _, yl := range ys.Locations {
+	for i, yl := range ys.Locations {
+		if yl == nil {
+			return nil, nullEntryError(fmt.Sprintf("http.servers[%d].locations[%d]", idx, i))
+		}
 		loc, err := yl.convert()
 		if err != nil {
 			return nil, err
@@ -555,7 +574,11 @@ func (yl *yamlLocation) convert() (*Location, error) {
 		loc.ReturnCode = yl.Return.Code
 		loc.ReturnArg = yl.Return.Body
 	}
-	for _, pr := range yl.ProxyRedirect {
+	// An empty From is a prefix of every value and would shadow the later rules.
+	for i, pr := range yl.ProxyRedirect {
+		if pr == nil || pr.From == "" {
+			return nil, fmt.Errorf(`location %q: proxy_redirect[%d] needs "off", "default" or from/to`, yl.Path, i)
+		}
 		loc.ProxyRedirects = append(loc.ProxyRedirects, ProxyRedirect{From: pr.From, To: pr.To})
 	}
 	loc.HideHeaders = yl.HideHeaders
@@ -564,7 +587,10 @@ func (yl *yamlLocation) convert() (*Location, error) {
 	for k, v := range yl.ProxySetHead {
 		loc.ProxyHeaders = append(loc.ProxyHeaders, ProxyHeader{Name: k, Value: v})
 	}
-	for _, cp := range yl.ProxyCookie {
+	for i, cp := range yl.ProxyCookie {
+		if cp == nil || cp.From == "" {
+			return nil, fmt.Errorf("location %q: proxy_cookie_path[%d] needs from/to", yl.Path, i)
+		}
 		loc.CookiePaths = append(loc.CookiePaths, CookiePath{From: cp.From, To: cp.To})
 	}
 	for _, r := range yl.Rewrites {
@@ -695,8 +721,12 @@ func applyCommonToHTTP(h *HTTP, c *yamlCommon) error {
 		return err
 	}
 	h.Gzip = g
-	h.AddHeaders = c.headers()
-	h.Access = c.access()
+	if h.AddHeaders, err = c.headers(); err != nil {
+		return err
+	}
+	if h.Access, err = c.access(); err != nil {
+		return err
+	}
 	h.Auth = c.auth()
 	h.Autoindex = c.Autoindex
 	h.ProxyInterceptErrors = c.ProxyInterceptErrors
@@ -719,8 +749,12 @@ func applyCommonToServer(s *Server, c *yamlCommon) error {
 		return err
 	}
 	s.Gzip = g
-	s.AddHeaders = c.headers()
-	s.Access = c.access()
+	if s.AddHeaders, err = c.headers(); err != nil {
+		return err
+	}
+	if s.Access, err = c.access(); err != nil {
+		return err
+	}
 	s.Auth = c.auth()
 	s.Autoindex = c.Autoindex
 	s.ProxyInterceptErrors = c.ProxyInterceptErrors
@@ -748,8 +782,12 @@ func applyCommonToLocation(loc *Location, c *yamlCommon) error {
 		return err
 	}
 	loc.Gzip = g
-	loc.AddHeaders = c.headers()
-	loc.Access = c.access()
+	if loc.AddHeaders, err = c.headers(); err != nil {
+		return err
+	}
+	if loc.Access, err = c.access(); err != nil {
+		return err
+	}
 	loc.Auth = c.auth()
 	loc.Autoindex = c.Autoindex
 	loc.ProxyInterceptErrors = c.ProxyInterceptErrors
@@ -835,25 +873,34 @@ func (c *yamlCommon) gzip() (GzipSettings, error) {
 	return g, nil
 }
 
-func (c *yamlCommon) headers() []AddHeader {
+func (c *yamlCommon) headers() ([]AddHeader, error) {
 	var out []AddHeader
-	for _, h := range c.AddHeaders {
+	for i, h := range c.AddHeaders {
+		if h == nil || h.Name == "" {
+			return nil, fmt.Errorf("add_headers[%d] needs a name", i)
+		}
 		out = append(out, AddHeader{Name: h.Name, Value: h.Value, Always: h.Always})
 	}
-	return out
+	return out, nil
 }
 
-func (c *yamlCommon) access() []AccessRule {
+// access rejects entries that are not exactly one rule: skipping an empty one or
+// half of a double one could drop a deny and leave the scope open.
+func (c *yamlCommon) access() ([]AccessRule, error) {
 	var out []AccessRule
-	for _, a := range c.Access {
+	for i, a := range c.Access {
 		switch {
+		case a == nil || a.Allow == "" && a.Deny == "":
+			return nil, fmt.Errorf("access[%d] is empty: it needs an allow or a deny", i)
+		case a.Allow != "" && a.Deny != "":
+			return nil, fmt.Errorf("access[%d] has both allow and deny: rules apply in order, so write them as two entries", i)
 		case a.Allow != "":
 			out = append(out, AccessRule{Allow: true, Cidr: a.Allow})
-		case a.Deny != "":
+		default:
 			out = append(out, AccessRule{Allow: false, Cidr: a.Deny})
 		}
 	}
-	return out
+	return out, nil
 }
 
 func (c *yamlCommon) auth() *AuthBasic {
@@ -895,13 +942,19 @@ func (c *yamlCommon) sizeAndTimeouts(body **int64, connectT, readT, sendT **time
 func (ys *yamlStream) convert() (*Stream, error) {
 	st := &Stream{Upstreams: map[string]*Upstream{}}
 	for name, yu := range ys.Upstreams {
+		if yu == nil {
+			return nil, nullEntryError(fmt.Sprintf("stream.upstreams %q", name))
+		}
 		up, err := yu.convert(name)
 		if err != nil {
 			return nil, err
 		}
 		st.Upstreams[name] = up
 	}
-	for _, yss := range ys.Servers {
+	for i, yss := range ys.Servers {
+		if yss == nil {
+			return nil, nullEntryError(fmt.Sprintf("stream.servers[%d]", i))
+		}
 		ss, err := yss.convert()
 		if err != nil {
 			return nil, err

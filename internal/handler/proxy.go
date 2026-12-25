@@ -75,6 +75,9 @@ type ProxyOptions struct {
 	SendTimeout    time.Duration     // 0 → no per-write deadline (proxy_send_timeout)
 	Keepalive      int               // idle keep-alive conns to backend; 0 → 512 default
 	SSLVerify      bool              // proxy_ssl_verify: verify the upstream cert (default off, like nginx)
+	// NormalizePath is the normalization Prefix was matched under; nil means
+	// the path was matched as is.
+	NormalizePath func(string) string
 }
 
 // writeDeadlineConn refreshes the write deadline before each Write, giving
@@ -131,10 +134,25 @@ func NewProxy(rawURL string, opts ProxyOptions, pools map[string]upstream.Pool, 
 		}
 		req.URL.Scheme = target.Scheme
 		req.URL.Host = target.Host
-		if replaceURI {
-			rest := strings.TrimPrefix(req.URL.Path, strings.TrimSuffix(prefix, "/"))
-			req.URL.Path = joinPath(target.Path, rest)
+		// The upstream gets the path as the client sent it, slashes and encoding
+		// included, except where that would undo the location match.
+		p, clean := req.URL.Path, req.URL.Path
+		if opts.NormalizePath != nil {
+			clean = opts.NormalizePath(p)
 		}
+		if hasParentSegment(p) {
+			// "/admin/../x" was matched as "/x"; sent as is, the upstream could
+			// still serve it as something under /admin/
+			p = clean
+		}
+		if replaceURI {
+			if !strings.HasPrefix(p, prefix) && strings.HasPrefix(clean, prefix) {
+				p = clean // "//api/x" matched location /api/
+			}
+			p = joinPath(target.Path, strings.TrimPrefix(p, strings.TrimSuffix(prefix, "/")))
+		}
+		// a RawPath that no longer encodes Path is ignored by net/url
+		req.URL.Path = p
 		// nginx default: proxy_set_header Host $proxy_host
 		req.Host = target.Host
 		if ip := clientIP(req.RemoteAddr); ip != "" {
@@ -444,6 +462,20 @@ func rewriteCookiePath(header string, rws []CookieRewrite) string {
 		}
 	}
 	return strings.Join(parts, ";")
+}
+
+// hasParentSegment reports whether a decoded path contains a ".." segment,
+// with "\" also taken as a separator.
+func hasParentSegment(p string) bool {
+	if !strings.Contains(p, "..") {
+		return false
+	}
+	for _, seg := range strings.FieldsFunc(p, func(c rune) bool { return c == '/' || c == '\\' }) {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
 }
 
 func joinPath(a, b string) string {

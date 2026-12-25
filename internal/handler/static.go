@@ -58,7 +58,13 @@ func (s *Static) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if fi.IsDir() {
 		if !strings.HasSuffix(r.URL.Path, "/") {
-			http.Redirect(w, r, r.URL.Path+"/", http.StatusMovedPermanently)
+			// Clean as FilePath does: "//docs/" or "/\docs/" as a Location
+			// would send the browser to host "docs".
+			target := path.Clean("/" + strings.ReplaceAll(r.URL.Path, `\`, "/"))
+			if target != "/" {
+				target += "/"
+			}
+			http.Redirect(w, r, target, http.StatusMovedPermanently)
 			return
 		}
 		for _, idx := range s.Index {

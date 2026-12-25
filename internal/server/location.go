@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"path"
 	"regexp"
 	"sort"
 	"strconv"
@@ -91,16 +92,40 @@ func newLocationSet(routes []*route) (*locationSet, error) {
 	return s, nil
 }
 
+// normalizeMatchPath returns the form of a decoded URL path that locations and
+// the actuator check compare against, so that respelling a protected path
+// ("//admin", "/%5Cadmin", "/x/../admin") cannot dodge its rules. "\" counts as
+// "/" (as in Static.FilePath), repeated slashes merge and dot segments are
+// resolved. A path naming a directory, by a trailing slash or a final "." or
+// "..", keeps one trailing slash: "/api/" must still match location /api/.
+func normalizeMatchPath(p string) string {
+	p = strings.ReplaceAll(p, `\`, "/")
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	clean := path.Clean(p)
+	if clean == "/" {
+		return clean
+	}
+	switch p[strings.LastIndexByte(p, '/')+1:] {
+	case "", ".", "..":
+		return clean + "/"
+	}
+	return clean
+}
+
 // match implements nginx location selection: exact first, then the longest
 // matching prefix (which short-circuits regexes if declared ^~), then
-// regexes in config order, falling back to the best prefix.
-func (s *locationSet) match(path string) *route {
-	if r, ok := s.exact[path]; ok {
+// regexes in config order, falling back to the best prefix. It compares the
+// normalized uri and leaves the request's own path alone.
+func (s *locationSet) match(uri string) *route {
+	uri = normalizeMatchPath(uri)
+	if r, ok := s.exact[uri]; ok {
 		return r
 	}
 	var bestPrefix *route
 	for _, r := range s.prefixes {
-		if strings.HasPrefix(path, r.pattern) {
+		if strings.HasPrefix(uri, r.pattern) {
 			bestPrefix = r
 			break
 		}
@@ -109,7 +134,7 @@ func (s *locationSet) match(path string) *route {
 		return bestPrefix
 	}
 	for _, r := range s.regexes {
-		if r.re.MatchString(path) {
+		if r.re.MatchString(uri) {
 			return r
 		}
 	}
