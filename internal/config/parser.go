@@ -83,12 +83,13 @@ func (p *parser) parseBlock(inBlock bool) ([]Directive, error) {
 // written, so Windows paths such as C:\nginx\html work; nginx would turn the
 // \n and \t in them into control characters. Other arguments get nginx's
 // escapes. The list matches the fields Config.resolvePaths anchors, plus
-// include and pid.
+// include and pid. fastcgi_pass and an upstream's server may name a unix socket.
 var pathDirectives = map[string]bool{
 	"root": true, "alias": true, "include": true, "pid": true,
 	"access_log": true, "error_log": true,
 	"ssl_certificate": true, "ssl_certificate_key": true,
 	"auth_basic_user_file": true, "proxy_cache_path": true,
+	"fastcgi_cache_path": true, "fastcgi_pass": true, "server": true,
 }
 
 func mkDirective(words []token, block []Directive) Directive {

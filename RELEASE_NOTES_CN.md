@@ -2,6 +2,18 @@
 
 本项目遵循语义化版本。
 
+## v1.7.0 — 2026-12-29
+
+- 新增原生 FastCGI v1 客户端支持，可直接承载 `php-fpm` / `php-cgi` 等 PHP 站点（纯 Go 实现，零新增外部依赖，兼容 Windows 7 32/64 位与 Linux）：
+  - `fastcgi_pass` 同时支持 TCP 地址（如 `127.0.0.1:9000`）、Unix 域套接字（`unix:/run/php/php-fpm.sock`）及 `upstream` 负载均衡池（支持连接失败故障转移、`$upstream_addr` 日志记录与 `fastcgi_keep_conn` 长连接复用池，内置跨平台陈旧空闲连接探测重拨与防 worker 占满机制，且严守已送达 `POST` 不重放）。
+  - 双配置前端（`nginx.conf` 与 `YAML`）同步支持 `fastcgi_index`、`fastcgi_param`（YAML `fastcgi_params`，支持 `if_not_empty`）、`fastcgi_split_path_info`、`fastcgi_connect_timeout`、`fastcgi_send_timeout`、`fastcgi_read_timeout`、`fastcgi_buffering`、`fastcgi_buffers`、`fastcgi_max_temp_file_size`、`fastcgi_intercept_errors`（联动自定义 `error_page` 与内置 Crest SVG 错误页）、`fastcgi_hide_header`、`fastcgi_pass_header`、`fastcgi_keep_conn`、`fastcgi_cache_path`、`fastcgi_cache`、`fastcgi_cache_valid`。
+  - 默认内置完整标准 CGI/PHP 参数（含 `SCRIPT_FILENAME` 等，YAML 配置仅需 `root` 与 `fastcgi_pass` 即可运行 WordPress / Laravel / Symfony 等主流框架）；`nginx.conf` 引用 `include fastcgi_params;` 或 `include fastcgi.conf;`（含 `.default`）且磁盘无本地文件时自动回退内置标准定义（磁盘文件存在时优先读取本地文件）。
+  - 补齐 `$document_root`、`$fastcgi_script_name`、`$fastcgi_path_info`、`$https`、`$content_type`、`$content_length`、`$remote_port`、`$server_name`、`$server_addr`、`$server_port` 等变量；自动丢弃客户端 `Proxy` 请求头防范 `httpoxy`（CVE-2016-5385）漏洞，`REMOTE_USER` 仅传递经 `auth_basic` 实际校验通过的身份，`FCGI_STDERR` 输出统一收口至 `error_log`（单请求 64 KiB 截断保护）。
+- 对齐 PHP 路由联动与静态/缓存安全边界：
+  - 目录 `index`（如 `index index.php index.html`）与 `try_files`（支持 `/index.php?$query_string` 查询串拆分、`try_files $uri $uri.php =404` 候选脚本重匹配、`location ~ \.php$ { try_files $uri =404; }` 及命中受保护静态 `location` 重匹配）均在执行当前目录访问控制与限流后进行内部重定向，防止泄漏 `.php` 源码或绕过目录权限/限流；跨内部重定向同 zone 限流不重复计费且完整保持 `limit_conn` 生命周期。
+  - 拦截 `/a.php/` 尾斜杠请求、大小写不敏感文件系统上的 `/index.PHP` 变体（含 `@named` FastCGI 场景）以及 Windows 尾点、尾空格与 NTFS `::$DATA` 数据流路径，防止落入静态文件处理器泄漏源码。
+  - 修复共享缓存（`proxy_cache` / `fastcgi_cache`）在多行 `Set-Cookie`（如首行为空、次行有效）或多行 `Cache-Control`（任意行含 `private` / `no-store` / `no-cache` 或最小 `max-age<=0`）下的缓存排除判定，避免会话响应写入共享缓存。
+
 ## v1.6.1 — 2026-12-25
 
 - 修复 YAML 配置解析空节点（`null`、`~` 或空列表项 `-`）时的空指针 panic 与空条目静默忽略问题：

@@ -4,6 +4,52 @@ A drop-in nginx alternative written in Go: single binary, zero runtime
 dependencies, natively compatible with `nginx.conf`, plus a cleaner YAML config
 format and a built-in browser admin console.
 
+## v1.7.0 — 2026-12-29
+
+- Added native FastCGI v1 client support for serving PHP applications via
+  `php-fpm` / `php-cgi` (pure Go, zero new external dependencies, compatible with
+  Windows 7 32/64-bit and Linux):
+  - `fastcgi_pass` supports TCP addresses (`127.0.0.1:9000`), Unix domain sockets
+    (`unix:/run/php/php-fpm.sock`), and `upstream` load-balancing pools (with
+    connection-failure failover, `$upstream_addr` logging, and `fastcgi_keep_conn`
+    persistent connection pooling featuring cross-platform stale-idle detection,
+    worker-starvation prevention, and strict non-replay of delivered `POST`
+    requests).
+  - Full dual-frontend (`nginx.conf` and `YAML`) support for `fastcgi_index`,
+    `fastcgi_param` (YAML `fastcgi_params`, including `if_not_empty`),
+    `fastcgi_split_path_info`, `fastcgi_connect_timeout`, `fastcgi_send_timeout`,
+    `fastcgi_read_timeout`, `fastcgi_buffering`, `fastcgi_buffers`,
+    `fastcgi_max_temp_file_size`, `fastcgi_intercept_errors` (integrating with
+    `error_page` and built-in Crest SVG error pages), `fastcgi_hide_header`,
+    `fastcgi_pass_header`, `fastcgi_keep_conn`, `fastcgi_cache_path`,
+    `fastcgi_cache`, and `fastcgi_cache_valid`.
+  - Built-in standard CGI/PHP parameters (including `SCRIPT_FILENAME`, enabling
+    WordPress / Laravel / Symfony setups in YAML with just `root` and
+    `fastcgi_pass`); `include fastcgi_params;` and `include fastcgi.conf;` (plus
+    `.default`) fall back automatically to built-in standard definitions when no
+    local file exists on disk (local files on disk always take precedence).
+  - Added `$document_root`, `$fastcgi_script_name`, `$fastcgi_path_info`,
+    `$https`, `$content_type`, `$content_length`, `$remote_port`, `$server_name`,
+    `$server_addr`, and `$server_port`; strips client `Proxy` headers to mitigate
+    `httpoxy` (CVE-2016-5385), populates `REMOTE_USER` exclusively from verified
+    `auth_basic` credentials, and routes `FCGI_STDERR` to `error_log` (capped at
+    64 KiB per request).
+- Aligned PHP routing and static/cache security boundaries:
+  - Directory `index` (`index index.php index.html`) and `try_files` (including
+    `/index.php?$query_string` query splitting, `try_files $uri $uri.php =404`
+    script candidate re-matching, `location ~ \.php$ { try_files $uri =404; }`,
+    and restricted target static `location` re-matching) execute after the current
+    location's access controls and rate/connection limits, preventing PHP source
+    disclosure and directory ACL/limit bypasses while deduplicating same-zone
+    limits across internal redirects.
+  - Blocked trailing-slash file paths (`/a.php/`), case variants (`/index.PHP` on
+    case-insensitive filesystems, including `@named` FastCGI setups), and Windows
+    trailing dots, trailing spaces, and NTFS `::$DATA` alternate data streams from
+    falling through to static file serving.
+  - Hardened shared response caching (`proxy_cache` / `fastcgi_cache`) to inspect
+    every `Set-Cookie` header field and merge multi-line `Cache-Control` headers
+    (`private`, `no-store`, `no-cache`, and minimum `max-age`).
+
 ## v1.6.1 — 2026-12-25
 
 - Fixed nil-pointer panics and silent entry drops when parsing `null` / empty YAML

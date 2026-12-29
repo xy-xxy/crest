@@ -93,6 +93,11 @@ func (c *Config) resolvePaths(base string) {
 	for k, v := range h.CachePaths {
 		h.CachePaths[k] = abs(v) // created on demand, no warning
 	}
+	for _, up := range h.Upstreams {
+		for i := range up.Servers {
+			up.Servers[i].Addr = absUnixAddr(up.Servers[i].Addr, abs)
+		}
+	}
 	if h.Auth != nil {
 		h.Auth.UserFile = abs(h.Auth.UserFile)
 		warnMissing("auth_basic_user_file", h.Auth.UserFile)
@@ -113,6 +118,7 @@ func (c *Config) resolvePaths(base string) {
 			l.Root = abs(l.Root)
 			warnMissing("root", l.Root)
 			l.Alias = abs(l.Alias)
+			l.FastCGIPass = absUnixAddr(l.FastCGIPass, abs) // php-fpm may start later, no warning
 			warnMissing("alias", l.Alias)
 			if l.Auth != nil {
 				l.Auth.UserFile = abs(l.Auth.UserFile)

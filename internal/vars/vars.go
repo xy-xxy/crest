@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"time"
 )
 
 type ctxKey int
@@ -20,6 +21,14 @@ const (
 type requestSlot struct {
 	upstream string // $upstream_addr
 	peer     string // connection address, once SetRealIP replaced RemoteAddr
+	server   string // $server_name
+	user     string // the name auth_basic has checked
+	loc      *Location
+	split    splitOrigin
+	// redirects counts location lookups, bounding internal redirect loops.
+	redirects int
+	limits    Limits
+	client    http.ResponseWriter // the server's own, for SetReadDeadline
 }
 
 func slotOf(r *http.Request) *requestSlot {
@@ -66,6 +75,77 @@ func SetRealIP(r *http.Request, addr string) {
 func RealIPSet(r *http.Request) bool {
 	s := slotOf(r)
 	return s != nil && s.peer != ""
+}
+
+// SetServerName stores $server_name, the primary name of the selected server.
+func SetServerName(r *http.Request, name string) {
+	if s := slotOf(r); s != nil {
+		s.server = name
+	}
+}
+
+// CountRedirect counts one location lookup of r and returns the total so far.
+func CountRedirect(r *http.Request) int {
+	s := slotOf(r)
+	if s == nil {
+		return 0
+	}
+	s.redirects++
+	return s.redirects
+}
+
+// SetUser stores the user name whose password auth_basic has checked. It stays
+// valid when an internal redirect takes the request to another location.
+func SetUser(r *http.Request, name string) {
+	if s := slotOf(r); s != nil {
+		s.user = name
+	}
+}
+
+// User returns the name stored by SetUser. $remote_user, in contrast, is whatever
+// the client claims to be.
+func User(r *http.Request) string {
+	if s := slotOf(r); s != nil {
+		return s.user
+	}
+	return ""
+}
+
+// Limits holds the names of the limit_req and limit_conn zones the request is
+// currently counted in. An internal redirect from inside a limited location must
+// not count the same request in the same zone again.
+type Limits struct {
+	Req, Conn map[string]bool
+}
+
+// LimitsOf returns the request's limit state, ready to be written to.
+func LimitsOf(r *http.Request) *Limits {
+	s := slotOf(r)
+	if s == nil {
+		s = &requestSlot{}
+	}
+	if s.limits.Req == nil {
+		s.limits = Limits{Req: map[string]bool{}, Conn: map[string]bool{}}
+	}
+	return &s.limits
+}
+
+// SetClient stores the ResponseWriter the server passed in, before anything has
+// wrapped it.
+func SetClient(r *http.Request, w http.ResponseWriter) {
+	if s := slotOf(r); s != nil {
+		s.client = w
+	}
+}
+
+// SetReadDeadline limits how long reads from the client may take; the zero time
+// lifts the limit. It is how a read that is already waiting can be ended.
+func SetReadDeadline(r *http.Request, t time.Time) error {
+	s := slotOf(r)
+	if s == nil || s.client == nil {
+		return http.ErrNotSupported
+	}
+	return http.NewResponseController(s.client).SetReadDeadline(t)
 }
 
 func peerAddr(r *http.Request) string {
@@ -117,8 +197,39 @@ func Value(r *http.Request, name string) string {
 	case "realip_remote_port":
 		_, port, _ := net.SplitHostPort(peerAddr(r))
 		return port
+	case "remote_port":
+		// port 0 means real_ip replaced the address and the port is unknown
+		if _, port, _ := net.SplitHostPort(r.RemoteAddr); port != "0" {
+			return port
+		}
+		return ""
+	case "remote_user":
+		user, _, _ := r.BasicAuth()
+		return user
 	case "request_method":
 		return r.Method
+	case "content_type":
+		return r.Header.Get("Content-Type")
+	case "content_length":
+		return contentLength(r)
+	case "https":
+		if r.TLS != nil {
+			return "on"
+		}
+		return ""
+	case "server_name":
+		if s := slotOf(r); s != nil {
+			return s.server
+		}
+		return ""
+	case "server_addr", "server_port":
+		addr, port := localAddr(r)
+		if name == "server_addr" {
+			return addr
+		}
+		return port
+	case "document_root", "realpath_root", "request_filename", "fastcgi_script_name", "fastcgi_path_info":
+		return locationValue(r, name)
 	case "scheme":
 		if r.TLS != nil {
 			return "https"

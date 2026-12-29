@@ -22,7 +22,8 @@ type includeExpander struct {
 // context (main, http, server, location, upstream, stream, map, ...).
 // Relative patterns resolve against baseDir (the main config file's directory,
 // matching nginx's conf_prefix semantics). Glob patterns matching zero files
-// succeed quietly; literal file paths that do not exist return an error.
+// succeed quietly; literal file paths that do not exist return an error, except
+// for nginx's stock FastCGI parameter files (see builtinInclude).
 func expandIncludes(ds []Directive, mainPath, baseDir string) ([]Directive, []string, error) {
 	exp := &includeExpander{
 		baseDir:  baseDir,
@@ -114,6 +115,11 @@ func (e *includeExpander) loadOne(incDir *Directive, path string) ([]Directive, 
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
+		if !hasGlobMeta(incDir.Args[0]) {
+			if ds, ok, err := builtinInclude(path, err); ok {
+				return ds, err
+			}
+		}
 		return nil, errDirective(incDir, err.Error())
 	}
 	sub, err := Parse(string(data))

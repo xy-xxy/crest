@@ -554,6 +554,13 @@ http:
           limit_conn: {zone: addr, max: 10}
           client_max_body_size: 200m
 
+        - path: \.php$                  # PHP 站点：index 里加上 index.php
+          match: regex
+          try_files: [$uri, =404]
+          fastcgi_pass: 127.0.0.1:9000  # 或 unix:/run/php/php-fpm.sock、upstream 名
+          fastcgi_params: {APP_ENV: production}   # 追加或覆盖；常用参数已内置
+          fastcgi_read_timeout: 300s
+
         - path: /download/
           alias: /var/www/files/
           autoindex: true
@@ -637,6 +644,8 @@ stream:
       <tr><td>path + match</td><td>匹配方式：prefix(默认) / exact / regex / regex_i / prefix_priority（对应 nginx 空 / = / ~ / ~* / ^~）</td><td>{path: /ping, match: exact}</td></tr>
       <tr><td>path: "@名字"</td><td>命名 location，仅由 try_files 跳转进入</td><td>try_files: [$uri, "@backend"]</td></tr>
       <tr><td>proxy_pass</td><td>反向代理；host 为 upstream 名或地址；带尾部 / 时替换匹配前缀；WebSocket 自动升级</td><td>http://pool/</td></tr>
+      <tr><td>fastcgi_pass</td><td>交给 PHP（php-fpm / php-cgi）执行；host:port、unix:/路径 或 upstream 名。配好 root 即可运行，SCRIPT_FILENAME 等参数自动发送；不能与 proxy_pass 同时使用</td><td>unix:/run/php/php-fpm.sock</td></tr>
+      <tr><td>fastcgi_split_path_info</td><td>从路径拆出脚本与 PATH_INFO 的正则，必须有两个捕获组</td><td>^(.+?\.php)(/.*)$</td></tr>
       <tr><td>proxy_set_header</td><td>传给后端的请求头（支持变量）</td><td>{Host: $host, X-Real-IP: $remote_addr}</td></tr>
       <tr><td>proxy_cookie_path</td><td>改写后端 Set-Cookie 的 Path 前缀</td><td>[{from: /api/, to: /}]</td></tr>
       <tr><td>proxy_redirect</td><td>改写后端 3xx 的 Location 头前缀；off 关闭，缺省按 proxy_pass→location 自动改</td><td>[{from: 'http://backend/', to: /api/}]</td></tr>
@@ -647,7 +656,7 @@ stream:
       <tr><td>valid_referers</td><td>防盗链：非法 Referer 返回 403；规则 none/blocked/server_names/域名/~正则</td><td>[none, server_names, "*.trusted.com"]</td></tr>
       <tr><td>return</td><td>直接响应；30x + body 为跳转</td><td>{code: 200, body: "ok $scheme"}</td></tr>
       <tr><td>rewrites</td><td>正则重写；flag: last / break / redirect / permanent；$1-$9 捕获组</td><td>{pattern: "^/old/(.*)$", replacement: /new/$1, flag: permanent}</td></tr>
-      <tr><td>try_files</td><td>依次探测文件，末项为兜底（URI / =404 / @named）；SPA 常用</td><td>[$uri, $uri/, /index.html]</td></tr>
+      <tr><td>try_files</td><td>依次探测文件，末项为兜底（URI / =404 / @named），可带查询串；SPA 与 PHP 框架常用</td><td>[$uri, $uri/, "/index.php?$query_string"]</td></tr>
       <tr><td>alias</td><td>替换匹配前缀映射目录（区别于 root 拼接全路径）</td><td>alias: /var/assets/</td></tr>
       <tr><td>proxy_cache(_valid)</td><td>启用缓存区 + TTL；响应带 X-Cache-Status</td><td>proxy_cache_valid: [{codes: [200], time: 10m}]</td></tr>
       <tr><td>limit_req / limit_conn</td><td>限速（burst/nodelay）/ 并发上限</td><td>{zone: perip, burst: 10, nodelay: true}</td></tr></table></details>
@@ -669,11 +678,22 @@ stream:
       <tr><td>proxy_intercept_errors</td><td>后端返回 4xx/5xx 时，是否丢弃其响应，改用 error_pages 或内置错误页。默认 false，原样透传后端的状态码、响应头和正文；JSON 接口请保持关闭</td><td>proxy_intercept_errors: true</td></tr>
       <tr><td>gzip</td><td>同 http 层，可局部覆盖</td><td>{enabled: false}</td></tr></table></details>
 
+      <details><summary>FastCGI / PHP（http / server / location 就近覆盖）</summary>
+      <table><tr><th>字段</th><th>说明</th><th>示例</th></tr>
+      <tr><td>fastcgi_params</td><td>追加或覆盖传给 PHP 的参数，支持变量；各层按名称合并。也可写成列表 [{name, value, if_not_empty}]，if_not_empty 表示值为空时不发送</td><td>{APP_ENV: prod, HTTPS: {value: $https, if_not_empty: true}}</td></tr>
+      <tr><td>fastcgi_index</td><td>请求以 / 结尾时补上的脚本名；通常用 index 即可</td><td>index.php</td></tr>
+      <tr><td>fastcgi_intercept_errors</td><td>PHP 返回 4xx/5xx 时，是否改用 error_pages 或内置错误页。默认 false，原样透传</td><td>fastcgi_intercept_errors: true</td></tr>
+      <tr><td>fastcgi_connect_timeout / fastcgi_send_timeout / fastcgi_read_timeout</td><td>连接 / 发送 / 等待 PHP 输出的超时，默认各 60s，超时返回 504</td><td>fastcgi_read_timeout: 300s</td></tr>
+      <tr><td>fastcgi_keep_conn</td><td>复用到 php-fpm 的连接，默认 false。空闲连接会占用 worker，有请求排队时自动让出</td><td>fastcgi_keep_conn: true</td></tr>
+      <tr><td>fastcgi_buffering / fastcgi_buffers / fastcgi_max_temp_file_size</td><td>含义同对应的 proxy_ 指令</td><td>{count: 8, size: 32k}</td></tr>
+      <tr><td>fastcgi_hide_header / fastcgi_pass_header</td><td>隐藏 / 放行 PHP 的响应头（默认隐藏 Status、X-Accel-*）</td><td>[X-Powered-By]</td></tr>
+      <tr><td>fastcgi_cache(_valid)</td><td>缓存 PHP 页面，缓存区用 cache_paths 定义。不要用于内容随登录 Cookie 变化的页面</td><td>fastcgi_cache: zone1</td></tr></table></details>
+
       <details><summary>upstreams（负载均衡）</summary>
       <table><tr><th>字段</th><th>说明</th><th>示例</th></tr>
       <tr><td>balancer</td><td>round_robin(默认加权轮询) / least_conn / ip_hash</td><td>balancer: least_conn</td></tr>
       <tr><td>keepalive</td><td>到后端的空闲长连接数（连接复用，降低握手开销）</td><td>keepalive: 32</td></tr>
-      <tr><td>servers[].address</td><td>后端地址（无端口默认 :80）</td><td>127.0.0.1:9001</td></tr>
+      <tr><td>servers[].address</td><td>后端地址（无端口默认 :80）；用于 fastcgi_pass 时可写 unix:/路径</td><td>127.0.0.1:9001</td></tr>
       <tr><td>weight</td><td>权重，默认 1</td><td>weight: 3</td></tr>
       <tr><td>max_fails / fail_timeout</td><td>窗口内失败 N 次摘除 fail_timeout（默认 1 次 / 10s）</td><td>max_fails: 2, fail_timeout: 30s</td></tr>
       <tr><td>backup / down</td><td>备用节点（主全挂才启用）/ 手动摘除</td><td>backup: true</td></tr></table></details>
@@ -695,6 +715,13 @@ stream:
       <tr><td>$proxy_add_x_forwarded_for</td><td>追加客户端 IP 后的 XFF 链</td><td></td></tr>
       <tr><td>$http_*、$arg_*、$cookie_*</td><td>任意请求头 / 查询参数 / Cookie</td><td>$http_user_agent</td></tr>
       <tr><td>$upstream_addr</td><td>实际服务的后端地址（日志用）</td><td></td></tr>
+      <tr><td>$document_root / $realpath_root</td><td>当前 root 或 alias 目录 / 解析符号链接后的目录</td><td></td></tr>
+      <tr><td>$fastcgi_script_name / $fastcgi_path_info</td><td>PHP 脚本路径 / 其后的附加路径（配合 fastcgi_split_path_info）</td><td>/index.php、/users/7</td></tr>
+      <tr><td>$request_filename</td><td>请求对应的磁盘文件路径</td><td></td></tr>
+      <tr><td>$https</td><td>HTTPS 请求为 on，否则为空</td><td></td></tr>
+      <tr><td>$content_type / $content_length</td><td>请求体的类型 / 长度</td><td></td></tr>
+      <tr><td>$server_name / $server_addr / $server_port</td><td>匹配站点的首个 server_name / 接受连接的地址 / 端口</td><td></td></tr>
+      <tr><td>$remote_port / $remote_user</td><td>客户端端口 / Basic 认证用户名（未启用 auth_basic 时未经校验）</td><td></td></tr>
       <tr><td>$request_time / $status …</td><td>log_formats 专用：耗时、状态码、字节数等</td><td>$body_bytes_sent</td></tr></table></details>
     </div>
     <div class="editor">

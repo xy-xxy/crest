@@ -13,7 +13,6 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -50,7 +49,9 @@ type Instance struct {
 	caches        map[string]*cache.Cache
 	streams       []*stream.Server
 	maps          []compiledMap
-	proxies       []http.Handler // from handler.NewProxy; idle upstream conns closed on Shutdown
+	proxies       []http.Handler       // from handler.NewProxy; idle upstream conns closed on Shutdown
+	fcgiIdle      *handler.FastCGIPool // fastcgi_keep_conn; nil when nothing uses it
+	closers       []io.Closer          // closed as Shutdown begins
 
 	// handoffMu guards what a reload moves between instances: sockets, and
 	// which caches this instance owns (and so closes on Shutdown).
@@ -530,17 +531,13 @@ func (i *Instance) buildVHost(sv *config.Server, pools map[string]upstream.Pool)
 		index = []string{"index.html"}
 	}
 
+	v := &vhost{cfg: sv, serverName: primaryServerName(sv)}
 	var routes []*route
-	named := map[string]*route{}
 	hasPlainRoot := false
 	for _, loc := range sv.Locations {
-		rt, err := i.buildRoute(loc, sv, pools, root, index)
+		rt, err := i.buildRoute(v, loc, pools, root, index)
 		if err != nil {
 			return nil, err
-		}
-		if strings.HasPrefix(loc.Pattern, "@") {
-			named[loc.Pattern] = rt
-			continue
 		}
 		if loc.Modifier == "" && loc.Pattern == "/" {
 			hasPlainRoot = true
@@ -557,7 +554,13 @@ func (i *Instance) buildVHost(sv *config.Server, pools map[string]upstream.Pool)
 		if rate, after := resolveRate(i.cfg.HTTP, sv, nil); rate > 0 {
 			hd = handler.WrapLimitRate(hd, rate, after)
 		}
-		hd, err := i.wrapLimits(hd, sv, nil, nil)
+		lv, err := newLocationVars(nil, st, "")
+		if err != nil {
+			return nil, err
+		}
+		rt := &route{pattern: "/", static: st, vars: lv}
+		hd = &indexRedirect{inst: i, v: v, rt: rt, content: hd}
+		hd, err = i.wrapLimits(hd, sv, nil, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -572,18 +575,19 @@ func (i *Instance) buildVHost(sv *config.Server, pools map[string]upstream.Pool)
 		if hd, err = i.applyPolicies(hd, sv, nil); err != nil {
 			return nil, err
 		}
-		routes = append(routes, &route{pattern: "/", static: st, handler: hd})
+		rt.handler = hd
+		routes = append(routes, rt)
 	}
 	locs, err := newLocationSet(routes)
 	if err != nil {
 		return nil, err
 	}
-	locs.named = named
 	names, err := buildNameMatchers(sv.ServerNames)
 	if err != nil {
 		return nil, err
 	}
-	v := &vhost{cfg: sv, locs: locs, names: names, serverHeader: serverHeaderValue(h.ServerTokens, sv.ServerTokens)}
+	v.locs, v.names = locs, names
+	v.serverHeader = serverHeaderValue(h.ServerTokens, sv.ServerTokens)
 	v.blockActuator = resolveBlockActuator(h.BlockActuator, sv.BlockActuator)
 	v.realIP = resolveRealIP(sv.RealIP, h.RealIP)
 	v.rewrites, err = compileRewrites(sv.Rewrites)
@@ -627,13 +631,25 @@ func (i *Instance) buildVHost(sv *config.Server, pools map[string]upstream.Pool)
 	return v, nil
 }
 
-// buildRoute assembles one location's full middleware chain.
-func (i *Instance) buildRoute(loc *config.Location, sv *config.Server, pools map[string]upstream.Pool, root string, index []string) (*route, error) {
-	hd, st, err := i.buildHandler(loc, sv, pools, root, index)
+// buildRoute assembles the full middleware chain of one of v's locations.
+func (i *Instance) buildRoute(v *vhost, loc *config.Location, pools map[string]upstream.Pool, root string, index []string) (*route, error) {
+	sv := v.cfg
+	fc := loc.FastCGI.Inherit(sv.FastCGI).Inherit(i.cfg.HTTP.FastCGI)
+	files := i.newStatic(loc, sv, root, index)
+	lv, err := newLocationVars(loc, files, fc.Index)
 	if err != nil {
 		return nil, fmt.Errorf("location %q (line %d): %w", loc.Pattern, loc.Line, err)
 	}
-	rt := &route{pattern: loc.Pattern, modifier: loc.Modifier, static: st}
+	hd, st, err := i.buildHandler(loc, sv, fc, pools, files, lv)
+	if err != nil {
+		return nil, fmt.Errorf("location %q (line %d): %w", loc.Pattern, loc.Line, err)
+	}
+	// return wins over both in buildHandler
+	proxied := loc.ProxyPass != "" && loc.ReturnCode == 0
+	fastcgi := loc.FastCGIPass != "" && loc.ReturnCode == 0
+	rt := &route{pattern: loc.Pattern, modifier: loc.Modifier, static: st, vars: lv, fastcgi: fastcgi}
+	rt.restricted = len(loc.Access) > 0 || len(loc.ValidReferers) > 0 ||
+		loc.Auth != nil && loc.Auth.Realm != "" && loc.Auth.Realm != "off"
 	rt.rewrites, err = compileRewrites(loc.Rewrites)
 	if err != nil {
 		return nil, fmt.Errorf("location %q: %w", loc.Pattern, err)
@@ -653,7 +669,11 @@ func (i *Instance) buildRoute(loc *config.Location, sv *config.Server, pools map
 		// full speed into the buffer, so the backend connection is released
 		// without waiting for a slow client. Everything outside (cache, gzip,
 		// add_header) then acts on the drained stream.
-		if bo, on := i.resolveBuffering(sv, loc); on {
+		h := i.cfg.HTTP
+		if bo, on := i.bufferOptions(
+			[]*bool{loc.ProxyBuffering, sv.ProxyBuffering, h.ProxyBuffering},
+			[]*int64{loc.ProxyBufferMem, sv.ProxyBufferMem, h.ProxyBufferMem},
+			[]*int64{loc.ProxyMaxTempFile, sv.ProxyMaxTempFile, h.ProxyMaxTempFile}); on {
 			hd = handler.WrapProxyBuffering(hd, bo)
 		}
 		name := loc.ProxyCache
@@ -672,14 +692,32 @@ func (i *Instance) buildRoute(loc *config.Location, sv *config.Server, pools map
 			hd = handler.WrapCache(hd, c, convertValids(valids))
 		}
 	}
-	// return wins over proxy_pass in buildHandler
-	hd = wrapErrorOrigin(hd, loc.ProxyPass != "" && loc.ReturnCode == 0,
-		boolOr(loc.ProxyInterceptErrors, sv.ProxyInterceptErrors, i.cfg.HTTP.ProxyInterceptErrors))
+	intercept := boolOr(loc.ProxyInterceptErrors, sv.ProxyInterceptErrors, i.cfg.HTTP.ProxyInterceptErrors)
+	if fastcgi {
+		if bo, on := i.bufferOptions([]*bool{fc.Buffering}, []*int64{fc.BufferMem}, []*int64{fc.MaxTempFile}); on {
+			hd = handler.WrapProxyBuffering(hd, bo)
+		}
+		if fc.Cache != "" && fc.Cache != "off" {
+			c := i.caches[fc.Cache]
+			if c == nil {
+				return nil, fmt.Errorf("location %q: unknown fastcgi_cache zone %q", loc.Pattern, fc.Cache)
+			}
+			hd = handler.WrapFastCGICache(hd, c, convertValids(fc.CacheValids))
+		}
+		intercept = boolOr(fc.InterceptErrors)
+	}
+	hd = wrapErrorOrigin(hd, proxied || fastcgi, intercept)
 	hd = handler.WrapGzip(hd, resolveGzip(i.cfg.HTTP.Gzip, sv.Gzip, loc.Gzip))
 	hd = wrapAddHeaders(hd, pickHeaders(i.cfg.HTTP.AddHeaders, sv.AddHeaders, loc.AddHeaders))
 	hd = wrapExpires(hd, resolveExpires(i.cfg.HTTP.Expires, sv.Expires, loc.Expires))
 	if rate, after := resolveRate(i.cfg.HTTP, sv, loc); rate > 0 {
 		hd = handler.WrapLimitRate(hd, rate, after)
+	}
+	if st != nil && !fastcgi {
+		hd = &indexRedirect{inst: i, v: v, rt: rt, content: hd}
+	}
+	if len(rt.tryFiles) > 0 {
+		hd = &tryFiles{inst: i, v: v, rt: rt, content: hd}
 	}
 	hd, err = i.wrapLimits(hd, sv, loc.LimitReq, loc.LimitConn)
 	if err != nil {
@@ -704,32 +742,30 @@ func (i *Instance) buildRoute(loc *config.Location, sv *config.Server, pools map
 	return rt, nil
 }
 
-// resolveBuffering resolves proxy_buffering and its sizes with nearest-scope
-// precedence. nginx defaults it on, and so does crest: the drain forwards data
-// as soon as it arrives, so buffering costs incremental responses nothing.
-func (i *Instance) resolveBuffering(sv *config.Server, loc *config.Location) (handler.BufferOptions, bool) {
-	h := i.cfg.HTTP
-	on := true
-	for _, v := range []*bool{loc.ProxyBuffering, sv.ProxyBuffering, h.ProxyBuffering} {
+// bufferOptions resolves proxy_buffering or fastcgi_buffering and its sizes,
+// each given innermost scope first. nginx defaults it on, and so does crest: the
+// drain forwards data as soon as it arrives, so buffering costs incremental
+// responses nothing.
+func (i *Instance) bufferOptions(buffering []*bool, mem, maxTemp []*int64) (handler.BufferOptions, bool) {
+	for _, v := range buffering {
 		if v != nil {
-			on = *v
+			if !*v {
+				return handler.BufferOptions{}, false
+			}
 			break
 		}
 	}
-	if !on {
-		return handler.BufferOptions{}, false
-	}
 	opts := handler.BufferOptions{ErrLog: i.errLog}
-	for _, v := range []*int64{loc.ProxyBufferMem, sv.ProxyBufferMem, h.ProxyBufferMem} {
+	for _, v := range mem {
 		if v != nil {
 			opts.MemLimit = *v
 			break
 		}
 	}
-	for _, v := range []*int64{loc.ProxyMaxTempFile, sv.ProxyMaxTempFile, h.ProxyMaxTempFile} {
+	for _, v := range maxTemp {
 		if v != nil {
-			// proxy_max_temp_file_size 0 disables the spill; the option uses
-			// a negative value for that so 0 can mean "unset"
+			// a maximum of 0 disables the spill; the option uses a negative
+			// value for that so 0 can mean "unset"
 			if *v == 0 {
 				opts.MaxTempFile = -1
 			} else {
@@ -791,7 +827,9 @@ func (i *Instance) applyPolicies(h http.Handler, sv *config.Server, loc *config.
 	return h, nil
 }
 
-func (i *Instance) buildHandler(loc *config.Location, sv *config.Server, pools map[string]upstream.Pool, root string, index []string) (http.Handler, *handler.Static, error) {
+// buildHandler returns the terminal handler of a location, and its file mapping
+// if it has one: files itself, or nil for return and proxy_pass.
+func (i *Instance) buildHandler(loc *config.Location, sv *config.Server, fc config.FastCGI, pools map[string]upstream.Pool, files *handler.Static, lv *vars.Location) (http.Handler, *handler.Static, error) {
 	if loc.ReturnCode != 0 {
 		var arg *vars.Template
 		if loc.ReturnArg != "" {
@@ -844,6 +882,18 @@ func (i *Instance) buildHandler(loc *config.Location, sv *config.Server, pools m
 		}
 		return h, nil, err
 	}
+	if loc.FastCGIPass != "" {
+		h, err := i.newFastCGI(loc, sv, fc, pools, files, lv)
+		if files.Root == "" && files.Alias == "" {
+			files = nil // nothing try_files could check
+		}
+		return h, files, err
+	}
+	return files, files, nil
+}
+
+// newStatic resolves the location's file mapping and static settings.
+func (i *Instance) newStatic(loc *config.Location, sv *config.Server, root string, index []string) *handler.Static {
 	r := loc.Root
 	if r == "" {
 		r = root
@@ -854,8 +904,7 @@ func (i *Instance) buildHandler(loc *config.Location, sv *config.Server, pools m
 	}
 	ai := boolOr(loc.Autoindex, sv.Autoindex, i.cfg.HTTP.Autoindex)
 	gzs := boolOr(loc.GzipStatic, sv.GzipStatic, i.cfg.HTTP.GzipStatic)
-	st := &handler.Static{Root: r, Alias: loc.Alias, Prefix: loc.Pattern, Index: idx, Autoindex: ai, GzipStatic: gzs, ErrLog: i.errLog}
-	return st, st, nil
+	return &handler.Static{Root: r, Alias: loc.Alias, Prefix: loc.Pattern, Index: idx, Autoindex: ai, GzipStatic: gzs, ErrLog: i.errLog}
 }
 
 func boolOr(vals ...*bool) bool {
@@ -922,9 +971,23 @@ func wrapBodyLimit(h http.Handler, max int64) http.Handler {
 			return
 		}
 		// chunked bodies have no Content-Length; enforce while reading
-		r.Body = http.MaxBytesReader(w, r.Body, max)
+		r.Body = &limitedBody{http.MaxBytesReader(w, r.Body, max), r.Body}
 		h.ServeHTTP(w, r)
 	})
+}
+
+// limitedBody is a request body under a location's client_max_body_size.
+type limitedBody struct {
+	io.ReadCloser
+	whole io.ReadCloser
+}
+
+// liftBodyLimit is called when a request leaves its location: as in nginx, what is
+// read from then on is only subject to the limit of the location that reads it.
+func liftBodyLimit(r *http.Request) {
+	if b, ok := r.Body.(*limitedBody); ok {
+		r.Body = b.whole
+	}
 }
 
 func buildPools(ups map[string]*config.Upstream) map[string]upstream.Pool {
@@ -1073,6 +1136,7 @@ func (a *AddrServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	} else {
 		r = vars.WithExtras(r, nil)
 	}
+	vars.SetClient(r, w)
 	var v *vhost
 	if g := a.selectGroup(r); g != nil {
 		v = g.match(r.Host)
@@ -1080,6 +1144,7 @@ func (a *AddrServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var protectActuator bool
 	var realip *realIP
 	if v != nil {
+		vars.SetServerName(r, v.serverName)
 		rw.serverHeader = v.serverHeader
 		protectActuator = v.blockActuator
 		realip = v.realIP
@@ -1152,14 +1217,25 @@ func (a *AddrServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// dispatch runs the nginx request phases: server rewrites, then a bounded
-// loop of location match → location rewrites → try_files → handler, where
-// "last" rewrites and try_files fallbacks re-enter location matching.
+// dispatch runs the nginx request phases: server rewrites, then the location
+// loop of serveLocation.
 func (a *AddrServer) dispatch(v *vhost, w http.ResponseWriter, r *http.Request) {
 	if applyRewrites(v.rewrites, w, r) == rwDone {
 		return
 	}
-	for cycle := 0; cycle < 10; cycle++ {
+	a.inst.serveLocation(v, w, r)
+}
+
+// maxLocationCycles bounds the location lookups of one request.
+const maxLocationCycles = 10
+
+// serveLocation runs a bounded loop of location match → location rewrites →
+// handler, where "last" rewrites re-enter location matching. tryFiles and
+// indexRedirect call it again from inside a handler; the bound covers all of a
+// request's lookups.
+func (i *Instance) serveLocation(v *vhost, w http.ResponseWriter, r *http.Request) {
+	liftBodyLimit(r)
+	for vars.CountRedirect(r) <= maxLocationCycles {
 		if v.blockActuator && blockActuator(w, r) {
 			return
 		}
@@ -1168,6 +1244,7 @@ func (a *AddrServer) dispatch(v *vhost, w http.ResponseWriter, r *http.Request) 
 			http.NotFound(w, r)
 			return
 		}
+		vars.SetLocation(r, rt.vars)
 		switch applyRewrites(rt.rewrites, w, r) {
 		case rwDone:
 			return
@@ -1177,35 +1254,51 @@ func (a *AddrServer) dispatch(v *vhost, w http.ResponseWriter, r *http.Request) 
 		if v.blockActuator && blockActuator(w, r) {
 			return
 		}
-		if len(rt.tryFiles) > 0 {
-			uri, code, redo, named := rt.resolveTryFiles(r)
-			if named != "" {
-				if nr := v.locs.named[named]; nr != nil {
-					nr.handler.ServeHTTP(w, r)
-					return
-				}
-				a.inst.errLog.Logf(logging.LevelError, "try_files references unknown named location %q", named)
-				http.Error(w, "500 Internal Server Error", http.StatusInternalServerError)
-				return
-			}
-			if code != 0 {
-				http.Error(w, fmt.Sprintf("%d %s", code, http.StatusText(code)), code)
-				return
-			}
-			r.URL.Path = uri
-			if redo {
-				continue
-			}
-			if v.blockActuator && blockActuator(w, r) {
-				return
-			}
-		}
 		rt.handler.ServeHTTP(w, r)
 		return
 	}
-	a.inst.errLog.Logf(logging.LevelError, "rewrite or internal redirection cycle for %q", r.RequestURI)
+	i.redirectCycle(w, r)
+}
+
+// serveNamed continues a request in the named location a try_files refers to.
+func (i *Instance) serveNamed(v *vhost, name string, w http.ResponseWriter, r *http.Request) {
+	rt := v.locs.named[name]
+	if rt == nil {
+		i.errLog.Logf(logging.LevelError, "try_files references unknown named location %q", name)
+		http.Error(w, "500 Internal Server Error", http.StatusInternalServerError)
+		return
+	}
+	if vars.CountRedirect(r) > maxLocationCycles {
+		i.redirectCycle(w, r)
+		return
+	}
+	liftBodyLimit(r)
+	vars.SetLocation(r, rt.vars)
+	// "location @app { rewrite ^ /index.php last; }"
+	switch applyRewrites(rt.rewrites, w, r) {
+	case rwDone:
+		return
+	case rwChanged:
+		i.serveLocation(v, w, r)
+		return
+	}
+	if v.blockActuator && blockActuator(w, r) {
+		return
+	}
+	rt.handler.ServeHTTP(w, r)
+}
+
+func (i *Instance) redirectCycle(w http.ResponseWriter, r *http.Request) {
+	i.errLog.Logf(logging.LevelError, "rewrite or internal redirection cycle for %q", r.RequestURI)
 	http.Error(w, "500 Internal Server Error", http.StatusInternalServerError)
 }
+
+type errorPageKey struct{}
+
+// isErrorPage reports whether r asks for an error_page. Such a request must not
+// go through try_files: a missing page is replaced by the built-in one, not by the
+// front controller of the application that may just have failed.
+func isErrorPage(r *http.Request) bool { return r.Context().Value(errorPageKey{}) != nil }
 
 // serveErrorPage answers an intercepted error: with its error_page if one is
 // configured and can be served, otherwise with the built-in page. The status
@@ -1222,7 +1315,7 @@ func (a *AddrServer) serveErrorPage(v *vhost, w http.ResponseWriter, r *http.Req
 	staged := h.Clone()
 	clearForErrorPage(h, code)
 
-	r2 := r.Clone(r.Context())
+	r2 := r.Clone(context.WithValue(r.Context(), errorPageKey{}, true))
 	r2.URL.Path = uri
 	r2.URL.RawQuery = ""
 	r2.RequestURI = uri
@@ -1241,6 +1334,8 @@ func (a *AddrServer) serveErrorPage(v *vhost, w http.ResponseWriter, r *http.Req
 	}
 	if rt := v.locs.match(uri); rt != nil {
 		ew := &errorPageWriter{ResponseWriter: &statusOverrideWriter{ResponseWriter: w, code: code}}
+		vars.SetLocation(r2, nil) // forget what the original URI was split into
+		vars.SetLocation(r2, rt.vars)
 		rt.handler.ServeHTTP(ew, r2)
 		if ew.intercepted == 0 {
 			return
@@ -1424,6 +1519,11 @@ func (i *Instance) Shutdown(ctx context.Context) error {
 	i.handoffMu.Unlock()
 	for _, b := range sockets {
 		b.close()
+	}
+	// Before the drain: an idle connection holds a php-fpm worker, which a
+	// successor instance may be waiting for.
+	for _, c := range i.closers {
+		c.Close()
 	}
 	var first error
 	for _, a := range i.Addrs {

@@ -92,6 +92,7 @@ type HTTP struct {
 	LimitRateAfter       *int64 // bytes sent before limiting starts
 	GzipStatic           *bool
 	RealIP               RealIP
+	FastCGI              FastCGI
 }
 
 // Expires is a parsed "expires" directive (ngx_http_headers_module).
@@ -207,6 +208,7 @@ type Server struct {
 	LimitRateAfter       *int64
 	GzipStatic           *bool
 	RealIP               RealIP
+	FastCGI              FastCGI
 	ValidReferers        []string
 	Line                 int
 }
@@ -223,6 +225,8 @@ type Location struct {
 	Alias                string
 	Index                []string
 	ProxyPass            string
+	FastCGIPass          string // host:port, unix:/path or an upstream name
+	FastCGISplitPath     string // fastcgi_split_path_info regex
 	ReturnCode           int
 	ReturnArg            string
 	Rewrites             []Rewrite
@@ -255,6 +259,7 @@ type Location struct {
 	LimitRateAfter       *int64
 	GzipStatic           *bool
 	RealIP               RealIP
+	FastCGI              FastCGI
 	ValidReferers        []string
 	Line                 int
 }
@@ -565,6 +570,13 @@ func loadHTTP(cfg *Config, block []Directive) (*HTTP, error) {
 			if err := parseRealIP(cfg, &h.RealIP, d); err != nil {
 				return nil, err
 			}
+		case "fastcgi_index", "fastcgi_param", "fastcgi_connect_timeout", "fastcgi_send_timeout",
+			"fastcgi_read_timeout", "fastcgi_buffering", "fastcgi_buffers", "fastcgi_max_temp_file_size",
+			"fastcgi_intercept_errors", "fastcgi_hide_header", "fastcgi_pass_header",
+			"fastcgi_keep_conn", "fastcgi_cache", "fastcgi_cache_valid":
+			if err := parseFastCGI(&h.FastCGI, d); err != nil {
+				return nil, err
+			}
 		case "limit_req_zone":
 			name, z, err := parseLimitReqZone(d)
 			if err != nil {
@@ -577,10 +589,15 @@ func loadHTTP(cfg *Config, block []Directive) (*HTTP, error) {
 				return nil, err
 			}
 			h.LimitConnZones[name] = z
-		case "proxy_cache_path":
+		case "proxy_cache_path", "fastcgi_cache_path":
 			name, dir, err := parseCachePath(cfg, d)
 			if err != nil {
 				return nil, err
+			}
+			// one namespace for both, so a clash would silently move the
+			// other cache
+			if old, dup := h.CachePaths[name]; dup && old != dir {
+				return nil, errDirective(d, fmt.Sprintf("keys_zone %q is already used for %q", name, old))
 			}
 			h.CachePaths[name] = dir
 		case "client_max_body_size":
@@ -708,7 +725,9 @@ func loadHTTP(cfg *Config, block []Directive) (*HTTP, error) {
 		case "default_type", "types", "sendfile", "keepalive_timeout",
 			"tcp_nopush", "tcp_nodelay", "types_hash_max_size",
 			"proxy_request_buffering", "proxy_buffer_size",
-			"proxy_busy_buffers_size", "proxy_temp_file_write_size":
+			"proxy_busy_buffers_size", "proxy_temp_file_write_size",
+			"fastcgi_request_buffering", "fastcgi_buffer_size",
+			"fastcgi_busy_buffers_size", "fastcgi_temp_file_write_size":
 			// 缓冲族：crest 直接流式转发上游响应（首字节先于后端写完即到达
 			// 客户端），没有可调的缓冲区，也无需关闭；静默接受以免真实
 			// nginx.conf 刷出无意义的告警。
@@ -781,6 +800,13 @@ func loadServer(cfg *Config, sd *Directive) (*Server, error) {
 			}
 		case "set_real_ip_from", "real_ip_header", "real_ip_recursive":
 			if err := parseRealIP(cfg, &s.RealIP, d); err != nil {
+				return nil, err
+			}
+		case "fastcgi_index", "fastcgi_param", "fastcgi_connect_timeout", "fastcgi_send_timeout",
+			"fastcgi_read_timeout", "fastcgi_buffering", "fastcgi_buffers", "fastcgi_max_temp_file_size",
+			"fastcgi_intercept_errors", "fastcgi_hide_header", "fastcgi_pass_header",
+			"fastcgi_keep_conn", "fastcgi_cache", "fastcgi_cache_valid":
+			if err := parseFastCGI(&s.FastCGI, d); err != nil {
 				return nil, err
 			}
 		case "limit_req":
@@ -945,7 +971,9 @@ func loadServer(cfg *Config, sd *Directive) (*Server, error) {
 		case "keepalive_timeout", "tcp_nopush", "tcp_nodelay",
 			"sendfile", "client_body_buffer_size",
 			"proxy_request_buffering", "proxy_buffer_size",
-			"proxy_busy_buffers_size", "proxy_temp_file_write_size":
+			"proxy_busy_buffers_size", "proxy_temp_file_write_size",
+			"fastcgi_request_buffering", "fastcgi_buffer_size",
+			"fastcgi_busy_buffers_size", "fastcgi_temp_file_write_size":
 			// 缓冲族：crest 直接流式转发上游响应（首字节先于后端写完即到达
 			// 客户端），没有可调的缓冲区，也无需关闭；静默接受以免真实
 			// nginx.conf 刷出无意义的告警。
@@ -961,8 +989,8 @@ func loadServer(cfg *Config, sd *Directive) (*Server, error) {
 }
 
 // loadLocation parses one location block, flattening nested locations into
-// the returned slice. Nested locations inherit root/index and the real_ip
-// directives from their parent when unset. The first element is always the
+// the returned slice. Nested locations inherit root/index and the real_ip and
+// fastcgi directives from their parent when unset. The first element is always the
 // location itself.
 func loadLocation(cfg *Config, ld *Directive) ([]*Location, error) {
 	loc := &Location{Line: ld.Line}
@@ -1007,6 +1035,19 @@ func loadLocation(cfg *Config, ld *Directive) ([]*Location, error) {
 				return nil, errDirective(d, fmt.Sprintf("invalid proxy_pass URL %q", d.Args[0]))
 			}
 			loc.ProxyPass = d.Args[0]
+		case "fastcgi_pass":
+			if len(d.Args) != 1 {
+				return nil, errDirective(d, "needs exactly one argument")
+			}
+			if _, _, err := ParseFastCGIPass(d.Args[0]); err != nil {
+				return nil, errDirective(d, err.Error())
+			}
+			loc.FastCGIPass = d.Args[0]
+		case "fastcgi_split_path_info":
+			if len(d.Args) != 1 {
+				return nil, errDirective(d, "needs exactly one argument")
+			}
+			loc.FastCGISplitPath = d.Args[0]
 		case "return":
 			code, arg, err := parseReturn(d)
 			if err != nil {
@@ -1030,6 +1071,13 @@ func loadLocation(cfg *Config, ld *Directive) ([]*Location, error) {
 			}
 		case "set_real_ip_from", "real_ip_header", "real_ip_recursive":
 			if err := parseRealIP(cfg, &loc.RealIP, d); err != nil {
+				return nil, err
+			}
+		case "fastcgi_index", "fastcgi_param", "fastcgi_connect_timeout", "fastcgi_send_timeout",
+			"fastcgi_read_timeout", "fastcgi_buffering", "fastcgi_buffers", "fastcgi_max_temp_file_size",
+			"fastcgi_intercept_errors", "fastcgi_hide_header", "fastcgi_pass_header",
+			"fastcgi_keep_conn", "fastcgi_cache", "fastcgi_cache_valid":
+			if err := parseFastCGI(&loc.FastCGI, d); err != nil {
 				return nil, err
 			}
 		case "limit_req":
@@ -1195,7 +1243,9 @@ func loadLocation(cfg *Config, ld *Directive) ([]*Location, error) {
 		case "proxy_http_version", "chunked_transfer_encoding",
 			"tcp_nopush", "tcp_nodelay", "keepalive_timeout", "client_body_buffer_size",
 			"proxy_request_buffering", "proxy_buffer_size",
-			"proxy_busy_buffers_size", "proxy_temp_file_write_size":
+			"proxy_busy_buffers_size", "proxy_temp_file_write_size",
+			"fastcgi_request_buffering", "fastcgi_buffer_size",
+			"fastcgi_busy_buffers_size", "fastcgi_temp_file_write_size":
 			// 缓冲族：crest 直接流式转发上游响应（首字节先于后端写完即到达
 			// 客户端），没有可调的缓冲区，也无需关闭；静默接受以免真实
 			// nginx.conf 刷出无意义的告警。
@@ -1203,6 +1253,9 @@ func loadLocation(cfg *Config, ld *Directive) ([]*Location, error) {
 		default:
 			cfg.warnf(d, "unknown directive %q in location block (ignored)", d.Name)
 		}
+	}
+	if err := loc.checkOneBackend(); err != nil {
+		return nil, fmt.Errorf("%s: %w", directiveLoc(ld), err)
 	}
 	flat := []*Location{loc}
 	for _, nd := range nested {
@@ -1221,6 +1274,10 @@ func loadLocation(cfg *Config, ld *Directive) ([]*Location, error) {
 				k.ProxyInterceptErrors = loc.ProxyInterceptErrors
 			}
 			k.RealIP = k.RealIP.Inherit(loc.RealIP)
+			k.FastCGI = k.FastCGI.Inherit(loc.FastCGI)
+			if k.FastCGISplitPath == "" {
+				k.FastCGISplitPath = loc.FastCGISplitPath
+			}
 		}
 		flat = append(flat, kids...)
 	}
@@ -1681,7 +1738,7 @@ func parseCachePath(cfg *Config, d *Directive) (name, dir string, err error) {
 			}
 			name = v
 		} else {
-			cfg.warnf(d, "proxy_cache_path parameter %q not supported (ignored)", a)
+			cfg.warnf(d, "%s parameter %q not supported (ignored)", d.Name, a)
 		}
 	}
 	if name == "" {

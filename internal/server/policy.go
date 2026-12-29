@@ -174,6 +174,7 @@ func (i *Instance) wrapAuth(h http.Handler, ab *config.AuthBasic) (http.Handler,
 			http.Error(w, "401 Authorization Required", http.StatusUnauthorized)
 			return
 		}
+		vars.SetUser(r, user)
 		h.ServeHTTP(w, r)
 	}), nil
 }

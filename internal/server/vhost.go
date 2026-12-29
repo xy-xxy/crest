@@ -20,6 +20,7 @@ type vhost struct {
 	rewrites      []*rewriteRule
 	cert          *tls.Certificate
 	errorPages    map[int]string
+	serverName    string  // $server_name
 	serverHeader  string  // Server header value per server_tokens
 	blockActuator bool    // resolved http/server setting, default on
 	realIP        *realIP // resolved http/server setting, nil = no trusted proxies

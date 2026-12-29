@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"errors"
 	"fmt"
 	"html"
 	"io"
@@ -9,9 +10,11 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"crest/internal/logging"
 )
@@ -64,16 +67,14 @@ func (s *Static) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if target != "/" {
 				target += "/"
 			}
+			if r.URL.RawQuery != "" {
+				target += "?" + r.URL.RawQuery
+			}
 			http.Redirect(w, r, target, http.StatusMovedPermanently)
 			return
 		}
-		for _, idx := range s.Index {
-			cand := filepath.Join(fsPath, idx)
-			if st, err := os.Stat(cand); err == nil && !st.IsDir() {
-				s.serveFile(w, r, cand, st)
-				return
-			}
-		}
+		// An index file is not looked for here: IndexURI has found none, or the
+		// request would have been redirected to it.
 		if s.Autoindex {
 			s.serveListing(w, r, fsPath)
 			return
@@ -82,7 +83,58 @@ func (s *Static) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "403 Forbidden", http.StatusForbidden)
 		return
 	}
+	if namesDirectory(r.URL.Path) {
+		// "/a.php/" is not the file "/a.php", as for the file system itself.
+		// Locations do not take it for one either, so serving it would send the
+		// source of a script.
+		http.NotFound(w, r)
+		return
+	}
 	s.serveFile(w, r, fsPath, fi)
+}
+
+// namesDirectory reports whether a URI path can only name a directory: it ends
+// in a separator or in a "." or ".." segment.
+func namesDirectory(p string) bool {
+	switch p[strings.LastIndexAny(p, `/\`)+1:] {
+	case "", ".", "..":
+		return true
+	}
+	return false
+}
+
+// IndexURI returns the URI of the index file that answers a request for a
+// directory, like ngx_http_index_module: the first of Index that exists, or an
+// absolute one ("/index.php") without checking. ok is false when uriPath is not
+// a directory with an index.
+func (s *Static) IndexURI(uriPath string) (uri string, ok bool) {
+	if !strings.HasSuffix(uriPath, "/") || len(s.Index) == 0 {
+		return "", false
+	}
+	dir := s.FilePath(uriPath)
+	if dir == "" {
+		return "", false
+	}
+	if fi, err := os.Stat(dir); err != nil || !fi.IsDir() {
+		return "", false
+	}
+	base := path.Clean("/" + strings.ReplaceAll(uriPath, `\`, "/"))
+	if base != "/" {
+		base += "/"
+	}
+	for _, idx := range s.Index {
+		if strings.HasPrefix(idx, "/") {
+			return idx, true
+		}
+		file := s.FilePath(base + idx)
+		if file == "" {
+			continue
+		}
+		if fi, err := os.Stat(file); err == nil && !fi.IsDir() {
+			return base + idx, true
+		}
+	}
+	return "", false
 }
 
 // serveListing renders an nginx-style directory index.
@@ -145,7 +197,7 @@ func (s *Static) FilePath(uriPath string) string {
 		base = s.Alias
 		rest = strings.TrimPrefix(upath, strings.TrimSuffix(s.Prefix, "/"))
 	}
-	if base == "" {
+	if base == "" || runtime.GOOS == "windows" && windowsAlias(upath) {
 		return ""
 	}
 	full := filepath.Join(base, filepath.FromSlash(rest))
@@ -153,6 +205,19 @@ func (s *Static) FilePath(uriPath string) string {
 		return ""
 	}
 	return full
+}
+
+// windowsAlias reports whether Windows would open a file under a name other than
+// its own: it ignores dots and spaces at the end of a name, and ":" selects a
+// stream of the file. "/index.php." and "/index.php::$DATA" would bypass a
+// location for .php and return the script's source. nginx rejects these too.
+func windowsAlias(p string) bool {
+	for _, seg := range strings.Split(p, "/") {
+		if strings.HasSuffix(seg, ".") || strings.HasSuffix(seg, " ") || strings.Contains(seg, ":") {
+			return true
+		}
+	}
+	return false
 }
 
 // withinBase reports whether p is base itself or sits inside it.
@@ -191,7 +256,7 @@ func (s *Static) serveFile(w http.ResponseWriter, r *http.Request, fsPath string
 
 func (s *Static) fail(w http.ResponseWriter, r *http.Request, err error, fsPath string) {
 	switch {
-	case os.IsNotExist(err):
+	case os.IsNotExist(err), errors.Is(err, syscall.ENOTDIR): // "/index.php/x" without a location for it
 		s.ErrLog.Logf(logging.LevelInfo, "open %q failed (404): %v", fsPath, err)
 		http.NotFound(w, r)
 	case os.IsPermission(err):

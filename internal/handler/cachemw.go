@@ -29,6 +29,19 @@ var cacheRecordSlots = make(chan struct{}, 4)
 
 // WrapCache serves GET/HEAD hits; only GET can populate the shared entry.
 func WrapCache(h http.Handler, c *cache.Cache, valids []CacheValid) http.Handler {
+	return wrapCache(h, c, valids, func(r *http.Request) string { return r.URL.RequestURI() })
+}
+
+// WrapFastCGICache is WrapCache for fastcgi_cache. A front controller serves
+// every page as /index.php and tells them apart by REQUEST_URI, so the original
+// URI is part of the key, not only the one the request was redirected to.
+func WrapFastCGICache(h http.Handler, c *cache.Cache, valids []CacheValid) http.Handler {
+	return wrapCache(h, c, valids, func(r *http.Request) string {
+		return r.URL.RequestURI() + "\x00fastcgi " + r.RequestURI
+	})
+}
+
+func wrapCache(h http.Handler, c *cache.Cache, valids []CacheValid, uri func(*http.Request) string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if (r.Method != http.MethodGet && r.Method != http.MethodHead) || r.Header.Get("Authorization") != "" {
 			h.ServeHTTP(w, r)
@@ -38,7 +51,7 @@ func WrapCache(h http.Handler, c *cache.Cache, valids []CacheValid) http.Handler
 		if r.TLS != nil {
 			scheme = "https"
 		}
-		key := scheme + "://" + r.Host + r.URL.RequestURI()
+		key := scheme + "://" + r.Host + uri(r)
 		if c.ServeVary(w, r, key) {
 			return
 		}
@@ -213,23 +226,32 @@ func (rec *cacheRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 
 // cacheTTL follows nginx precedence: upstream Cache-Control, then Expires,
 // then proxy_cache_valid. Set-Cookie responses and crest's own errors are never
-// cached.
+// cached. Several Cache-Control lines count as one list (RFC 9110, 5.3), of which
+// the most restrictive directive applies: an application often adds its own to one
+// set by a framework or by session_start().
 func cacheTTL(status int, h http.Header, valids []CacheValid) time.Duration {
-	if h == nil || h.Get("Set-Cookie") != "" || h.Get(InternalErrorHeader) != "" {
+	// Get would only see the first Set-Cookie line, which may be empty
+	if h == nil || len(h.Values("Set-Cookie")) > 0 || h.Get(InternalErrorHeader) != "" {
 		return 0
 	}
-	cc := strings.ToLower(h.Get("Cache-Control"))
+	cc := strings.ToLower(strings.Join(h.Values("Cache-Control"), ","))
 	if strings.Contains(cc, "no-store") || strings.Contains(cc, "no-cache") || strings.Contains(cc, "private") {
 		return 0
 	}
-	if i := strings.Index(cc, "max-age="); i >= 0 {
-		v := cc[i+len("max-age="):]
+	maxAge := -1
+	for _, v := range strings.Split(cc, "max-age=")[1:] {
 		if j := strings.IndexAny(v, ", "); j >= 0 {
 			v = v[:j]
 		}
-		if n, err := strconv.Atoi(v); err == nil {
-			return time.Duration(n) * time.Second
+		if n, err := strconv.Atoi(v); err == nil && (maxAge < 0 || n < maxAge) {
+			if n < 0 {
+				n = 0
+			}
+			maxAge = n
 		}
+	}
+	if maxAge >= 0 {
+		return time.Duration(maxAge) * time.Second
 	}
 	if exp := h.Get("Expires"); exp != "" {
 		if t, err := http.ParseTime(exp); err == nil {

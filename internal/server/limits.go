@@ -18,6 +18,11 @@ func (i *Instance) wrapLimitReq(h http.Handler, use *config.LimitReqUse) (http.H
 	keyT := i.reqZoneKeys[use.Zone]
 	rate := i.cfg.HTTP.LimitReqZones[use.Zone].Rate // this config's rate; the buckets may be shared with a reload successor
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		held := vars.LimitsOf(r)
+		if held.Req[use.Zone] {
+			h.ServeHTTP(w, r) // redirected here by index or try_files: already counted
+			return
+		}
 		key := keyT.Expand(vars.Request(r))
 		ok, delay := l.TakeAt(key, rate, use.Burst)
 		if !ok {
@@ -32,6 +37,8 @@ func (i *Instance) wrapLimitReq(h http.Handler, use *config.LimitReqUse) (http.H
 				return
 			}
 		}
+		held.Req[use.Zone] = true
+		defer delete(held.Req, use.Zone)
 		h.ServeHTTP(w, r)
 	}), nil
 }
@@ -43,13 +50,22 @@ func (i *Instance) wrapLimitConn(h http.Handler, use *config.LimitConnUse) (http
 	}
 	keyT := i.connZoneKeys[use.Zone]
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		held := vars.LimitsOf(r)
+		if held.Conn[use.Zone] {
+			h.ServeHTTP(w, r)
+			return
+		}
 		key := keyT.Expand(vars.Request(r))
 		if !l.Acquire(key, use.Max) {
 			i.errLog.Logf(logging.LevelWarn, "limiting connections, zone %q, client %q", use.Zone, key)
 			http.Error(w, "503 Service Temporarily Unavailable", http.StatusServiceUnavailable)
 			return
 		}
-		defer l.Release(key)
+		held.Conn[use.Zone] = true
+		defer func() {
+			delete(held.Conn, use.Zone)
+			l.Release(key)
+		}()
 		h.ServeHTTP(w, r)
 	}), nil
 }

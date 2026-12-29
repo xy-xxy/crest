@@ -85,7 +85,7 @@ Go 1.26.0 与独立 Go 1.20.14 下全量与 race 测试通过；缓存/监听测
 
 128MiB 的 Go 软限制不能代替硬 RSS 限额。应另为 OS、内核 socket、页缓存、TLS/gzip、缓存磁盘留余量；本结果不是“256MiB 整机”的保证。用 `limit_conn` 约束活跃 HTTP 请求，超过容量返回 503；它不控制尚未收到 HTTP 请求的空闲连接。
 
-缓存索引仍不持久化，异常退出可能留下缓存文件；FastCGI、stream TLS 终止仍为 TODO。本次没有生产网络、Windows 真机、长时间泄漏认证或无限连接攻击测试。
+缓存索引仍不持久化，异常退出可能留下缓存文件；stream TLS 终止仍为 TODO。本次没有生产网络、Windows 真机、长时间泄漏认证或无限连接攻击测试。
 
 完整指标摘要与历史失败在 `performance-results.json`，Linux 硬限制证据在 `performance-linux.json`，本机原始 RSS 时间序列保留于 `dist/perf/*.json`。
 

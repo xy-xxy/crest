@@ -58,6 +58,16 @@ func TestYAMLNullEntriesRejected(t *testing.T) {
 		{"proxy_redirect null", location("proxy_redirect: [null]"), `location "/api/": proxy_redirect[0]`},
 		{"proxy_redirect null after default", location("proxy_redirect: [default, null]"), `location "/api/": proxy_redirect[1]`},
 		{"proxy_cookie_path null", location("proxy_cookie_path: [null]"), `location "/api/": proxy_cookie_path[0]`},
+		{"fastcgi_params null value", location("fastcgi_params: {A: null}"), `line 4: fastcgi_params "A"`},
+		{"fastcgi_params no value", "http:\n  fastcgi_params:\n    A:" + okServer, `fastcgi_params "A"`},
+		{"fastcgi_params null value field", location("fastcgi_params: {A: {value: null}}"), `fastcgi_params "A": value`},
+		{"fastcgi_params null in list", location("fastcgi_params: [{name: A, value: b}, null]"), "fastcgi_params[1]"},
+		{"fastcgi_params bare dash", "http:\n  fastcgi_params:\n    - {name: A, value: b}\n    -" + okServer, "fastcgi_params[1]"},
+		{"fastcgi_params null name", location("fastcgi_params: [{name: null, value: b}]"), "fastcgi_params[0]: name"},
+		{"fastcgi_hide_header null", location("fastcgi_hide_header: [X-A, null]"), "fastcgi_hide_header[1]"},
+		{"fastcgi_pass_header null", "http:\n  servers:\n    - fastcgi_pass_header: [null]\n", "fastcgi_pass_header[0]"},
+		{"fastcgi_cache_valid null", location("fastcgi_cache_valid: [null]"), "fastcgi_cache_valid[0]"},
+
 		{"proxy_cookie_path without from", location("proxy_cookie_path: [{from: /a, to: /b}, {to: /}]"), `location "/api/": proxy_cookie_path[1]`},
 	}
 	for _, c := range cases {
@@ -115,6 +125,13 @@ http:
   limit_req_zones: {perip: {key: $remote_addr, rate: 5r/s}}
   limit_conn_zones: {conns: $remote_addr}
   cache_paths: {c: cache}
+  fastcgi_params: {APP_ENV: prod, HTTPS: {value: $https, if_not_empty: true}}
+  fastcgi_connect_timeout: 5s
+  fastcgi_send_timeout: 5s
+  fastcgi_read_timeout: 5s
+  fastcgi_buffering: true
+  fastcgi_buffers: {count: 8, size: 4k}
+  fastcgi_max_temp_file_size: 1m
   maps: [{source: $host, target: $site, cases: {default: a, "~^b": c}}]
   server_tokens: false
   block_actuator: true
@@ -151,6 +168,18 @@ http:
           limit_conn: {zone: conns, max: 1}
           valid_referers: [none]
           gzip: {enabled: false}
+        - path: \.php$
+          match: regex
+          fastcgi_pass: unix:/run/php.sock
+          fastcgi_index: index.php
+          fastcgi_split_path_info: ^(.+\.php)(/.*)$
+          fastcgi_params: [{name: A, value: b, if_not_empty: true}]
+          fastcgi_intercept_errors: true
+          fastcgi_keep_conn: true
+          fastcgi_hide_header: [X-A]
+          fastcgi_pass_header: [X-B]
+          fastcgi_cache: c
+          fastcgi_cache_valid: [{codes: [200], time: 1m}]
         - {path: /files/, alias: /srv/files, try_files: [$uri, =404]}
         - {path: /, return: {code: 200, body: ok}}
 stream:
@@ -197,7 +226,7 @@ stream:
 		}
 	}
 	walk(&doc, "")
-	if replaced < 150 {
+	if replaced < 190 {
 		t.Fatalf("only %d nodes replaced; the walk is broken", replaced)
 	}
 }

@@ -52,6 +52,7 @@ type yamlErrorLog struct {
 
 // yamlCommon holds directives valid at http, server and location scope.
 type yamlCommon struct {
+	yamlFastCGI          `yaml:",inline"`
 	Root                 string        `yaml:"root"`
 	Index                []string      `yaml:"index"`
 	Gzip                 *yamlGzip     `yaml:"gzip"`
@@ -103,6 +104,22 @@ type yamlAccessLog struct {
 type yamlBuffers struct {
 	Count int    `yaml:"count"`
 	Size  string `yaml:"size"`
+}
+
+// total is the memory budget; field names the directive in errors.
+func (b *yamlBuffers) total(field string) (*int64, error) {
+	if b == nil {
+		return nil, nil
+	}
+	if b.Count <= 0 {
+		return nil, fmt.Errorf("%s: count must be positive", field)
+	}
+	size, err := parseSizeStr(b.Size)
+	if err != nil {
+		return nil, fmt.Errorf("%s.size: %w", field, err)
+	}
+	total := int64(b.Count) * size
+	return &total, nil
 }
 
 type yamlGzip struct {
@@ -279,6 +296,8 @@ type yamlLocation struct {
 	Match         string               `yaml:"match"` // exact | prefix | regex | regex_i | prefix_priority
 	Alias         string               `yaml:"alias"`
 	ProxyPass     string               `yaml:"proxy_pass"`
+	FastCGIPass   string               `yaml:"fastcgi_pass"`
+	FastCGISplit  string               `yaml:"fastcgi_split_path_info"`
 	ProxySetHead  map[string]string    `yaml:"proxy_set_header"`
 	ProxyCookie   []*yamlCookiePath    `yaml:"proxy_cookie_path"`
 	Return        *yamlReturn          `yaml:"return"`
@@ -570,6 +589,15 @@ func (yl *yamlLocation) convert() (*Location, error) {
 	if yl.Path == "" {
 		return nil, fmt.Errorf("location needs a path")
 	}
+	if yl.FastCGIPass != "" {
+		if _, _, err := ParseFastCGIPass(yl.FastCGIPass); err != nil {
+			return nil, fmt.Errorf("location %q: %w", yl.Path, err)
+		}
+	}
+	loc.FastCGIPass, loc.FastCGISplitPath = yl.FastCGIPass, yl.FastCGISplit
+	if err := loc.checkOneBackend(); err != nil {
+		return nil, err
+	}
 	if yl.Return != nil {
 		loc.ReturnCode = yl.Return.Code
 		loc.ReturnArg = yl.Return.Body
@@ -736,6 +764,9 @@ func applyCommonToHTTP(h *HTTP, c *yamlCommon) error {
 	if h.RealIP, err = c.realIP(); err != nil {
 		return err
 	}
+	if h.FastCGI, err = c.yamlFastCGI.convert(); err != nil {
+		return err
+	}
 	if err = c.rateAndStatic(&h.LimitRate, &h.LimitRateAfter, &h.GzipStatic, &h.ProxySSLVerify, &h.ProxyBuffering, &h.ProxyBufferMem, &h.ProxyMaxTempFile); err != nil {
 		return err
 	}
@@ -762,6 +793,9 @@ func applyCommonToServer(s *Server, c *yamlCommon) error {
 		return err
 	}
 	if s.RealIP, err = c.realIP(); err != nil {
+		return err
+	}
+	if s.FastCGI, err = c.yamlFastCGI.convert(); err != nil {
 		return err
 	}
 	if err = c.rateAndStatic(&s.LimitRate, &s.LimitRateAfter, &s.GzipStatic, &s.ProxySSLVerify, &s.ProxyBuffering, &s.ProxyBufferMem, &s.ProxyMaxTempFile); err != nil {
@@ -797,6 +831,9 @@ func applyCommonToLocation(loc *Location, c *yamlCommon) error {
 	if loc.RealIP, err = c.realIP(); err != nil {
 		return err
 	}
+	if loc.FastCGI, err = c.yamlFastCGI.convert(); err != nil {
+		return err
+	}
 	if err = c.rateAndStatic(&loc.LimitRate, &loc.LimitRateAfter, &loc.GzipStatic, &loc.ProxySSLVerify, &loc.ProxyBuffering, &loc.ProxyBufferMem, &loc.ProxyMaxTempFile); err != nil {
 		return err
 	}
@@ -823,16 +860,9 @@ func (c *yamlCommon) rateAndStatic(rate, after **int64, gzstatic, sslVerify **bo
 	*gzstatic = c.GzipStatic
 	*sslVerify = c.ProxySSLVerify
 	*buffering = c.ProxyBuffering
-	if c.ProxyBuffers != nil {
-		if c.ProxyBuffers.Count <= 0 {
-			return fmt.Errorf("proxy_buffers: count must be positive")
-		}
-		size, err := parseSizeStr(c.ProxyBuffers.Size)
-		if err != nil {
-			return fmt.Errorf("proxy_buffers.size: %w", err)
-		}
-		total := int64(c.ProxyBuffers.Count) * size
-		*bufferMem = &total
+	var err error
+	if *bufferMem, err = c.ProxyBuffers.total("proxy_buffers"); err != nil {
+		return err
 	}
 	if c.ProxyMaxTempFile != "" {
 		n, err := parseSizeStr(c.ProxyMaxTempFile)

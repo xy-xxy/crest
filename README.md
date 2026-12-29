@@ -4,17 +4,17 @@
 </tr></table>
 
 ![Go](https://img.shields.io/badge/Go-1.20%2B-00ADD8?logo=go&logoColor=white)
-![Version](https://img.shields.io/badge/version-v1.6.1-17a2c6)
+![Version](https://img.shields.io/badge/version-v1.7.0-17a2c6)
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20(amd64%2Farm64)-555)
 ![Tests](https://img.shields.io/badge/tests-9%20packages%20passing-brightgreen)
 ![Config](https://img.shields.io/badge/config-nginx.conf%20%2B%20YAML-17a2c6)
 
-> Release notes: [English](RELEASE_NOTES_EN.md) · [中文](RELEASE_NOTES_CN.md) — current version **v1.6.1**
+> Release notes: [English](RELEASE_NOTES_EN.md) · [中文](RELEASE_NOTES_CN.md) — current version **v1.7.0**
 
 crest is a single-binary, zero-dependency web server and reverse proxy. It runs
-your existing `nginx.conf` as-is, adds a cleaner native YAML format, and ships a
-built-in browser admin console — aimed at small / internal / self-hosted
-deployments.
+your existing `nginx.conf` as-is, adds a cleaner native YAML format, hosts PHP
+through FastCGI (php-fpm), and ships a built-in browser admin console — aimed at
+small / internal / self-hosted deployments.
 
 Two config formats, auto-detected by file extension:
 
@@ -116,16 +116,65 @@ of `nginx.conf`).
 After starting, visit <http://localhost:8080/> (static page) and
 <http://localhost:8080/ping> (the `return` directive).
 
+## PHP sites (FastCGI)
+
+Point a location at php-fpm (or `php-cgi -b 127.0.0.1:9000` on Windows). A `root`
+and `fastcgi_pass` are enough: crest sends the usual CGI parameters, including
+`SCRIPT_FILENAME`, by itself. This runs WordPress, Laravel, Symfony and the like:
+
+```yaml
+http:
+  servers:
+    - listen: [8080]
+      root: /var/www/app/public
+      index: [index.php, index.html]
+      locations:
+        - path: /
+          try_files: [$uri, $uri/, "/index.php?$query_string"]
+        - path: \.php$
+          match: regex
+          try_files: [$uri, =404]
+          fastcgi_pass: unix:/run/php/php-fpm.sock    # or 127.0.0.1:9000, or an upstream name
+          # optional
+          fastcgi_params: {APP_ENV: production}
+          fastcgi_read_timeout: 300s
+```
+
+An nginx configuration works unchanged:
+
+```nginx
+server {
+    listen 8080;
+    root /var/www/app/public;
+    index index.php index.html;
+
+    location / {
+        try_files $uri $uri/ /index.php?$query_string;
+    }
+    location ~ \.php$ {
+        try_files $uri =404;
+        fastcgi_pass unix:/run/php/php-fpm.sock;
+        fastcgi_index index.php;
+        fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+        include fastcgi_params;
+    }
+}
+```
+
+`fastcgi_params` and `fastcgi.conf` (also with `.default`) do not have to exist:
+crest has nginx's versions built in and uses them when the included file is
+missing. A file on disk always wins, and any other missing include is an error.
+
 ## Supported directives
 
 | Context | Directives |
 |---|---|
 | main | `http` `stream` `ui` `log_rotate` (top-level built-in size/count/age log rotation; `events` / `worker_processes` etc. are accepted but ignored) |
 | any scope | `include` (file or glob patterns & nested includes, resolved relative to the main config directory) |
-| http | `server` `upstream` `log_format` `access_log` `error_log` `root` `index` `gzip*` `limit_req_zone` `limit_conn_zone` `proxy_cache_path` `client_max_body_size` `server_tokens` `block_actuator` `ssl_protocols` `expires` `proxy_buffering` `proxy_buffers` `proxy_max_temp_file_size` `proxy_intercept_errors` |
-| server | `listen` (with `ssl` / `default`) `server_name` `root` `index` `access_log` `location` `rewrite` `ssl_certificate` `ssl_certificate_key` `gzip*` `limit_req` `limit_conn` `proxy_cache` `proxy_cache_valid` `error_page` `client_max_body_size` `server_tokens` `block_actuator` `ssl_protocols` `expires` `proxy_buffering` `proxy_buffers` `proxy_max_temp_file_size` `proxy_intercept_errors` |
-| location | `root` `alias` `index` `proxy_pass` `return` `rewrite` `try_files` (incl. `@named`) `gzip*` `limit_req` `limit_conn` `proxy_cache` `proxy_cache_valid` `proxy_set_header` `proxy_cookie_path` `proxy_redirect` `proxy_hide_header` `proxy_pass_header` `client_max_body_size` `add_header` `allow`/`deny` `auth_basic`/`auth_basic_user_file` `autoindex` `expires` `proxy_connect_timeout`/`proxy_read_timeout` `proxy_buffering`/`proxy_buffers`/`proxy_max_temp_file_size` `proxy_intercept_errors` |
-| upstream | `server` (with `weight=` `max_fails=` `fail_timeout=` `backup` `down`) `least_conn` `ip_hash` |
+| http | `server` `upstream` `log_format` `access_log` `error_log` `root` `index` `gzip*` `limit_req_zone` `limit_conn_zone` `proxy_cache_path` `client_max_body_size` `server_tokens` `block_actuator` `ssl_protocols` `expires` `proxy_buffering` `proxy_buffers` `proxy_max_temp_file_size` `proxy_intercept_errors` `fastcgi_cache_path` `fastcgi_*` |
+| server | `listen` (with `ssl` / `default`) `server_name` `root` `index` `access_log` `location` `rewrite` `ssl_certificate` `ssl_certificate_key` `gzip*` `limit_req` `limit_conn` `proxy_cache` `proxy_cache_valid` `error_page` `client_max_body_size` `server_tokens` `block_actuator` `ssl_protocols` `expires` `proxy_buffering` `proxy_buffers` `proxy_max_temp_file_size` `proxy_intercept_errors` `fastcgi_*` |
+| location | `root` `alias` `index` `proxy_pass` `fastcgi_pass` `fastcgi_split_path_info` `return` `rewrite` `try_files` (incl. `@named`) `gzip*` `limit_req` `limit_conn` `proxy_cache` `proxy_cache_valid` `proxy_set_header` `proxy_cookie_path` `proxy_redirect` `proxy_hide_header` `proxy_pass_header` `client_max_body_size` `add_header` `allow`/`deny` `auth_basic`/`auth_basic_user_file` `autoindex` `expires` `proxy_connect_timeout`/`proxy_read_timeout` `proxy_buffering`/`proxy_buffers`/`proxy_max_temp_file_size` `proxy_intercept_errors` `fastcgi_*` |
+| upstream | `server` (`host:port`, or `unix:/path` for FastCGI; with `weight=` `max_fails=` `fail_timeout=` `backup` `down`) `least_conn` `ip_hash` |
 | stream | `upstream` `server` |
 | stream server | `listen` (with `udp`) `proxy_pass` `proxy_timeout` `proxy_connect_timeout` `proxy_responses` |
 
@@ -137,6 +186,15 @@ After starting, visit <http://localhost:8080/> (static page) and
 
 `gzip*` = `gzip` `gzip_types` `gzip_min_length` `gzip_comp_level` (inherited
 across http/server/location).
+
+`fastcgi_*` = `fastcgi_index` `fastcgi_param` (YAML `fastcgi_params`)
+`fastcgi_connect_timeout` `fastcgi_send_timeout` `fastcgi_read_timeout`
+`fastcgi_buffering` `fastcgi_buffers` `fastcgi_max_temp_file_size`
+`fastcgi_intercept_errors` `fastcgi_hide_header` `fastcgi_pass_header`
+`fastcgi_keep_conn` `fastcgi_cache` `fastcgi_cache_valid` (inherited across
+http/server/location). `fastcgi_buffer_size` `fastcgi_busy_buffers_size`
+`fastcgi_temp_file_write_size` and `fastcgi_request_buffering` are accepted and
+have no effect. In YAML, `fastcgi_cache` uses the zones of `cache_paths`.
 
 ## Runtime logs
 
@@ -427,11 +485,65 @@ same address; hostnames are compared as written, so changing `localhost:80` to
 - **variables**: `$uri` `$request_uri` `$args` `$is_args` `$host` `$scheme`
   `$remote_addr` `$request_method` `$http_*` `$arg_*` `$cookie_*` etc. in
   `return`/`rewrite`/`try_files`; `${name}` form also works
+- **FastCGI variables**: `$document_root` `$realpath_root` `$request_filename`
+  `$fastcgi_script_name` `$fastcgi_path_info` `$https` `$content_type`
+  `$content_length` `$remote_port` `$remote_user` `$server_name` `$server_addr`
+  `$server_port`
 - **rewrite**: `last`/`break`/`redirect`/`permanent` flags, `$1`-`$9` captures,
   the `?` query-merge / trailing-`?` drop behavior matches nginx; `last` re-runs
   location matching (bounded to 10 cycles)
 - **try_files**: `try_files $uri $uri/ /fallback;`, last item is an internal
-  redirect or a `=404`-style status — ready for SPAs
+  redirect or a `=404`-style status — ready for SPAs. The redirect may carry its
+  own query string (`/index.php?$query_string`), which replaces the request's.
+  `$uri/` matching a directory requested without its slash redirects to it (301).
+  As in nginx, the location's own access rules, `auth_basic`, body size and limits
+  apply before `try_files`, and a redirected request holds its `limit_conn` slot
+  until it has been answered. A file found under another name is served by the same
+  location, with two exceptions that nginx does not make. If its URI belongs to a
+  location with `fastcgi_pass` (or `return`, or `proxy_pass` other than in
+  `location /`), it is answered there, so `try_files $uri $uri.php =404` runs the
+  script instead of sending its source. The same goes for a location with its own
+  `allow`/`deny`, `auth_basic` or `valid_referers`, so `try_files $uri $uri.bak =404`
+  does not get around `location ~ \.bak$ { deny all; }`
+- **index**: a request for a directory is redirected internally to its index
+  file, so `index index.php` runs the script in the location for `.php` files.
+  The directory's own access rules, `auth_basic` and limits apply first. A file
+  requested with a trailing slash (`/a.php/`) is a 404
+- **fastcgi_pass**: `host:port`, `unix:/path` or an upstream name, optionally
+  after `fastcgi://`; variables are not supported. Upstreams balance and fail
+  over as for `proxy_pass`; a POST or PATCH is only sent to a second backend if
+  the first cannot have received it. An unreachable backend, a broken response or
+  a rejected request is a 502, a timeout (60s each by default) a 504. What PHP
+  writes to stderr goes to `error_log`, at most 64 KiB per request
+- **fastcgi_param**: on top of the defaults every request header is sent as
+  `HTTP_*`, except `Proxy` (httpoxy) and, as in nginx, names with characters other
+  than letters, digits and `-`. Three differences from nginx: parameters of
+  several scopes are merged by name, where nginx drops the outer ones as soon as
+  an inner scope has any; `REMOTE_USER` is empty unless `auth_basic` has checked
+  it, in this location or in the one that `index` or `try_files` redirected from
+  (set `fastcgi_param REMOTE_USER $remote_user` to send it anyway); and
+  `SERVER_SOFTWARE` is `crest`, so set `fastcgi_param SERVER_SOFTWARE nginx` if
+  an application such as WordPress looks for nginx to enable permalinks
+- **fastcgi_split_path_info**: a regex with two captures, the script and the path
+  info; `-t` rejects one with fewer. `try_files $fastcgi_script_name =404` keeps
+  `$fastcgi_path_info`. The `set $path_info …` line of Debian's
+  `fastcgi-php.conf` is ignored, so for URLs like `/index.php/users` write
+  `fastcgi_param PATH_INFO $fastcgi_path_info`
+- **fastcgi_keep_conn**: off by default. When on, up to 8 idle connections per
+  backend (upstream `keepalive` overrides it) are kept for 60s. An idle connection
+  occupies a php-fpm worker, so none is kept while other requests are waiting for
+  one. A connection that php-fpm has closed is replaced without counting against
+  `max_fails`. A POST, PATCH or upload is not sent twice if PHP may have received
+  it; to make that rare, it waits 1 ms on a reused connection to see that it stays
+  open
+- **fastcgi_cache**: works like `proxy_cache`, except that the original request
+  URI is part of the key, because a front controller serves every page as
+  `/index.php`. `fastcgi_cache_key`, `fastcgi_cache_bypass` and `fastcgi_no_cache`
+  are not supported: do not cache pages that depend on a login cookie
+- **fastcgi_intercept_errors**: like `proxy_intercept_errors`, off by default
+- **`.php` and case**: on Windows and macOS, where `/a.PHP` opens `a.php`, regex
+  locations ignore case in every server that uses `fastcgi_pass`, also if only in
+  a `@named` location, as in nginx
 - **HTTPS**: `listen 443 ssl` + `ssl_certificate`/`ssl_certificate_key`, certs
   chosen by SNI on `server_name`; the standard library negotiates **HTTP/2**
   automatically. TLS 1.2 minimum by default (`ssl_protocols` to override).
@@ -454,10 +566,13 @@ same address; hostnames are compared as written, so changing `localhost:80` to
   active/weight ratio); `ip_hash` (client sticks to one backend, fails over)
 - **limit_req**: nginx's leaky-bucket (`rate=Nr/s|r/m`, `burst=`, `nodelay`),
   503 over the limit, queued requests released at the rate
-- **limit_conn**: per-key concurrency count, 503 over the limit
+- **limit_conn**: per-key concurrency count, 503 over the limit. A request that
+  `index` or `try_files` redirects counts once per zone, for both kinds of limit;
+  if the locations use different zones, all of them apply
 - **proxy_cache**: disk store + in-memory index; TTL priority is upstream
-  `Cache-Control`/`Expires` > `proxy_cache_valid`; `no-store`/`private`/
-  `Set-Cookie`/`Authorization` requests are not cached; responses carry
+  `Cache-Control`/`Expires` > `proxy_cache_valid`; `no-store`/`no-cache`/`private`/
+  `Set-Cookie`/`Authorization` requests are not cached; of several `Cache-Control`
+  lines the most restrictive applies; responses carry
   `X-Cache-Status: HIT|MISS|BYPASS` (`BYPASS` means the recording budget is full).
   Kept across reloads, cold after a restart (index not persisted), and
   `Vary` selects independent variants by request header. GET and HEAD share
@@ -519,7 +634,8 @@ same address; hostnames are compared as written, so changing `localhost:80` to
   `log_format tsv '$status\t$uri';` writes tab-separated fields. Other
   backslashes (regex `\d`, `\.`) are kept. One deliberate difference: the path
   directives `root`, `alias`, `access_log`, `error_log`, `ssl_certificate`,
-  `ssl_certificate_key`, `auth_basic_user_file`, `proxy_cache_path`, `include` and `pid`
+  `ssl_certificate_key`, `auth_basic_user_file`, `proxy_cache_path`,
+  `fastcgi_cache_path`, `fastcgi_pass`, an upstream's `server`, `include` and `pid`
   keep backslashes as written, so Windows paths like `C:\nginx\html` work
   (nginx itself would turn their `\n` into a newline). A quoted path that ends
   in a backslash needs it doubled (`"C:\web\\"`), because `\"` escapes the
@@ -544,11 +660,11 @@ for tested workloads and the connection-burst limit; it is not a guarantee for
 arbitrary concurrency, payloads or deployment hardware.
 
 Single-process, multi-goroutine model — no master/worker. Requests with a body
-are not retried on upstream failure (the body may already be consumed). Single
+are not retried on upstream failure (the body may already be consumed); for
+FastCGI see `fastcgi_pass` above. `unix:` backends work with FastCGI only. Single
 cached object capped at 8MB (larger ones pass through uncached).
 
-- **TODO**: FastCGI (for PHP setups), `proxy_cache` index persistence, TLS
-  termination for stream
+- **TODO**: `proxy_cache` index persistence, TLS termination for stream
 
 ## Build
 
@@ -573,7 +689,7 @@ By default the script uses
 `WIN7_GOROOT=/path/to/go1.20.14 ./build.sh` to use another installation.
 The other three targets continue using `go` from PATH. No global SDK settings
 are changed; a missing or incorrect Win7 SDK stops the script before building.
-Build outputs default to `dist/`. Use `OUTPUT_DIR=dist/v1.6.1 ./build.sh` for
+Build outputs default to `dist/`. Use `OUTPUT_DIR=dist/v1.7.0 ./build.sh` for
 a versioned directory. Download packaged binaries from
 [GitHub Releases](https://github.com/xy-xxy/crest/releases); release binaries
 and checksums are no longer tracked at the repository root.
