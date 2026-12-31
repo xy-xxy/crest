@@ -155,11 +155,7 @@ func newLocationSet(routes []*route) (*locationSet, error) {
 			}
 			s.exact[r.pattern] = r
 		case "~", "~*":
-			pat := r.pattern
-			if r.modifier == "~*" || caseless {
-				pat = "(?i)" + pat
-			}
-			re, err := regexp.Compile(pat)
+			re, err := vars.CompileRegexp(r.pattern, r.modifier == "~*" || caseless)
 			if err != nil {
 				return nil, fmt.Errorf("location %q: invalid regex: %v", r.pattern, err)
 			}
@@ -203,9 +199,16 @@ func normalizeMatchPath(p string) string {
 // regexes in config order, falling back to the best prefix. It compares the
 // normalized uri and leaves the request's own path alone.
 func (s *locationSet) match(uri string) *route {
+	rt, _ := s.find(uri)
+	return rt
+}
+
+// find is match, also returning the groups of a regex location's match. They are
+// parts of the normalized uri.
+func (s *locationSet) find(uri string) (rt *route, groups []string) {
 	uri = normalizeMatchPath(uri)
 	if r, ok := s.exact[uri]; ok {
-		return r
+		return r, nil
 	}
 	var bestPrefix *route
 	for _, r := range s.prefixes {
@@ -215,12 +218,12 @@ func (s *locationSet) match(uri string) *route {
 		}
 	}
 	if bestPrefix != nil && bestPrefix.noRegex {
-		return bestPrefix
+		return bestPrefix, nil
 	}
 	for _, r := range s.regexes {
-		if r.re.MatchString(uri) {
-			return r
+		if groups := vars.FindGroups(r.re, uri); groups != nil {
+			return r, groups
 		}
 	}
-	return bestPrefix
+	return bestPrefix, nil
 }

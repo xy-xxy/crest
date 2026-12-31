@@ -4,12 +4,12 @@
 </tr></table>
 
 ![Go](https://img.shields.io/badge/Go-1.20%2B-00ADD8?logo=go&logoColor=white)
-![Version](https://img.shields.io/badge/version-v1.7.0-17a2c6)
+![Version](https://img.shields.io/badge/version-v1.8.0-17a2c6)
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20(amd64%2Farm64)-555)
 ![Tests](https://img.shields.io/badge/tests-9%20packages%20passing-brightgreen)
 ![Config](https://img.shields.io/badge/config-nginx.conf%20%2B%20YAML-17a2c6)
 
-> Release notes: [English](RELEASE_NOTES_EN.md) · [中文](RELEASE_NOTES_CN.md) — current version **v1.7.0**
+> Release notes: [English](RELEASE_NOTES_EN.md) · [中文](RELEASE_NOTES_CN.md) — current version **v1.8.0**
 
 crest is a single-binary, zero-dependency web server and reverse proxy. It runs
 your existing `nginx.conf` as-is, adds a cleaner native YAML format, hosts PHP
@@ -171,9 +171,9 @@ missing. A file on disk always wins, and any other missing include is an error.
 |---|---|
 | main | `http` `stream` `ui` `log_rotate` (top-level built-in size/count/age log rotation; `events` / `worker_processes` etc. are accepted but ignored) |
 | any scope | `include` (file or glob patterns & nested includes, resolved relative to the main config directory) |
-| http | `server` `upstream` `log_format` `access_log` `error_log` `root` `index` `gzip*` `limit_req_zone` `limit_conn_zone` `proxy_cache_path` `client_max_body_size` `server_tokens` `block_actuator` `ssl_protocols` `expires` `proxy_buffering` `proxy_buffers` `proxy_max_temp_file_size` `proxy_intercept_errors` `fastcgi_cache_path` `fastcgi_*` |
-| server | `listen` (with `ssl` / `default`) `server_name` `root` `index` `access_log` `location` `rewrite` `ssl_certificate` `ssl_certificate_key` `gzip*` `limit_req` `limit_conn` `proxy_cache` `proxy_cache_valid` `error_page` `client_max_body_size` `server_tokens` `block_actuator` `ssl_protocols` `expires` `proxy_buffering` `proxy_buffers` `proxy_max_temp_file_size` `proxy_intercept_errors` `fastcgi_*` |
-| location | `root` `alias` `index` `proxy_pass` `fastcgi_pass` `fastcgi_split_path_info` `return` `rewrite` `try_files` (incl. `@named`) `gzip*` `limit_req` `limit_conn` `proxy_cache` `proxy_cache_valid` `proxy_set_header` `proxy_cookie_path` `proxy_redirect` `proxy_hide_header` `proxy_pass_header` `client_max_body_size` `add_header` `allow`/`deny` `auth_basic`/`auth_basic_user_file` `autoindex` `expires` `proxy_connect_timeout`/`proxy_read_timeout` `proxy_buffering`/`proxy_buffers`/`proxy_max_temp_file_size` `proxy_intercept_errors` `fastcgi_*` |
+| http | `server` `upstream` `log_format` `access_log` `error_log` `root` `index` `gzip*` `sub_filter*` `subs_filter` `limit_req_zone` `limit_conn_zone` `proxy_cache_path` `client_max_body_size` `server_tokens` `block_actuator` `ssl_protocols` `expires` `proxy_buffering` `proxy_buffers` `proxy_max_temp_file_size` `proxy_intercept_errors` `fastcgi_cache_path` `fastcgi_*` |
+| server | `listen` (with `ssl` / `default`) `server_name` `root` `index` `access_log` `location` `rewrite` `ssl_certificate` `ssl_certificate_key` `gzip*` `sub_filter*` `subs_filter` `limit_req` `limit_conn` `proxy_cache` `proxy_cache_valid` `error_page` `client_max_body_size` `server_tokens` `block_actuator` `ssl_protocols` `expires` `proxy_buffering` `proxy_buffers` `proxy_max_temp_file_size` `proxy_intercept_errors` `fastcgi_*` |
+| location | `root` `alias` `index` `proxy_pass` `fastcgi_pass` `fastcgi_split_path_info` `return` `rewrite` `try_files` (incl. `@named`) `gzip*` `sub_filter*` `subs_filter` `limit_req` `limit_conn` `proxy_cache` `proxy_cache_valid` `proxy_set_header` `proxy_cookie_path` `proxy_redirect` `proxy_hide_header` `proxy_pass_header` `client_max_body_size` `add_header` `allow`/`deny` `auth_basic`/`auth_basic_user_file` `autoindex` `expires` `proxy_connect_timeout`/`proxy_read_timeout` `proxy_buffering`/`proxy_buffers`/`proxy_max_temp_file_size` `proxy_intercept_errors` `fastcgi_*` |
 | upstream | `server` (`host:port`, or `unix:/path` for FastCGI; with `weight=` `max_fails=` `fail_timeout=` `backup` `down`) `least_conn` `ip_hash` |
 | stream | `upstream` `server` |
 | stream server | `listen` (with `udp`) `proxy_pass` `proxy_timeout` `proxy_connect_timeout` `proxy_responses` |
@@ -181,11 +181,19 @@ missing. A file on disk always wins, and any other missing include is an error.
 `http` / `server` also accept `add_header` `allow`/`deny` `auth_basic*`
 `autoindex` `map` and the timeout directives (nearest scope wins).
 
+`proxy_pass` accepts variables, including the captures `$1`-`$9` and `(?<name>...)`
+of a regex `server_name`, `location`, `rewrite` or `map`; no `resolver` is needed. See
+[`proxy_pass` with variables](#nginx-aligned-semantics).
+
 `http` / `server` / `location` accept `set_real_ip_from` `real_ip_header`
 `real_ip_recursive`; each of the three is inherited on its own.
 
 `gzip*` = `gzip` `gzip_types` `gzip_min_length` `gzip_comp_level` (inherited
 across http/server/location).
+
+`sub_filter*` = `sub_filter` (YAML `sub_filters`) `sub_filter_once`
+`sub_filter_types` `sub_filter_last_modified`; `subs_filter` is the variant with
+flags. See [replacing text in responses](#replacing-text-in-responses).
 
 `fastcgi_*` = `fastcgi_index` `fastcgi_param` (YAML `fastcgi_params`)
 `fastcgi_connect_timeout` `fastcgi_send_timeout` `fastcgi_read_timeout`
@@ -442,7 +450,7 @@ same address; hostnames are compared as written, so changing `localhost:80` to
   location written with `//` or `\` therefore never matches. `rewrite` patterns,
   `$uri` and the access log still see the path as sent
 - **server_name matching**: exact → `*.example.com` (longest) → `www.*` (longest)
-  → `~regex` → default server
+  → `~regex` → default server. A regex ignores case
 - **root vs alias**: `root` appends the full URI, `alias` replaces the location prefix
 - **proxy_pass**: with a URI it replaces the location prefix (`/api/x` +
   `http://b/v1/` → `/v1/x`); without one it passes the original URI through.
@@ -450,6 +458,54 @@ same address; hostnames are compared as written, so changing `localhost:80` to
   cannot resolve it to something outside the matched location;
   default `Host: $proxy_host`, and injects `X-Real-IP` / `X-Forwarded-For` /
   `X-Forwarded-Proto`
+- **proxy_pass with variables**: the target is worked out for each request, in
+  nginx syntax and YAML alike. Names are looked up by the system's resolver, so
+  there is no `resolver` directive to configure.
+
+  ```nginx
+  # one location for eight services
+  location ~ ^/svc([1-8])(/.*)?$ { proxy_pass https://node$1.example.com$2; }
+
+  # one server for all tenants: acme.gw.example.com -> acme.internal.example.com
+  server {
+      server_name ~^(?<tenant>[^.]+)\.gw\.example\.com$;
+      location / { proxy_pass https://$tenant.internal.example.com; }
+  }
+
+  # a map picks the backend: an upstream, or an address
+  map $host $backend { default web; ~^api-(\d+)\. 10.0.0.$1:8080; }
+  location / { proxy_pass http://$backend; }
+  ```
+
+  - A host without a port that names an `upstream` is balanced over it, with
+    failover.
+  - HTTPS sends the expanded name as SNI and `Host`, and `proxy_ssl_verify on` checks
+    the certificate against it. For an `upstream`, with or without variables, that is
+    the name of the upstream, as in nginx, not the address of a member.
+  - Without a URI, the client's own path and arguments are passed on. That is also
+    the case when the URI is only a variable and it is empty: `/svc3` above
+    arrives as `/svc3`, as in nginx. Use `^/svc([1-8])(?:/(.*))?$` with
+    `https://node$1.example.com/$2` to always remove the prefix.
+  - A URI with variables replaces the path. The arguments are kept, unless the URL
+    says something about them itself: `/$2$is_args$args`, `/$2?tenant=$1`, or
+    `/$2?` to drop them. (nginx drops them for a plain `/$2`.)
+  - A URI without variables replaces the location prefix, as it does when the host
+    is fixed: `location /api/ { proxy_pass http://$backend/v2/; }` sends `/api/x`
+    as `/v2/x`. (nginx would send `/v2/` for every request.)
+  - A client cannot leave the host you wrote around a variable. Values are put into
+    the scheme, host, path and arguments separately; a host with any other
+    character than those of a name, address and port, or a scheme other than
+    `http` and `https`, is answered with 502 and logged. In the path and
+    arguments, `#`, `?`, spaces and the like are encoded. A variable behind the
+    last fixed part of a host (`example.com$2`) must begin with `/` or be empty;
+    only the last name or number may be completed (`node$1`, `10.0.0.1$1`), unless
+    it has the form of a top-level domain (a dot and two letters or more: `.com`,
+    `.local`). A port may be completed by the one variable right behind it, if there
+    is none in front of it: `127.0.0.1:900$1`, but not `node$1.example.com:80$2`.
+    Where nothing fixed follows a variable, as in `http://$1`, the client does choose
+    the host: capture no more than you need, or use a `map`
+  - Only a `"scheme://host"` with variables in it is accepted, not a variable
+    for the whole URL. `-t` reports what cannot become a valid URL
 - **real client IP**: behind a load balancer or CDN, `set_real_ip_from` lists the
   trusted proxies (IP or CIDR; default none, so nothing is trusted) and
   `real_ip_header` names the header they set (default `X-Real-IP`). The client
@@ -485,13 +541,24 @@ same address; hostnames are compared as written, so changing `localhost:80` to
 - **variables**: `$uri` `$request_uri` `$args` `$is_args` `$host` `$scheme`
   `$remote_addr` `$request_method` `$http_*` `$arg_*` `$cookie_*` etc. in
   `return`/`rewrite`/`try_files`; `${name}` form also works
+- **captures**: `$1`-`$9` hold the groups of the last regex that matched, in the
+  order `server_name`, server `rewrite`, `location`, location `rewrite`. Named
+  groups, `(?<name>...)` or `(?P<name>...)`, stay available as `$name` next to those of
+  later matches; one named like a `map` or built-in variable is ignored, and so is any
+  name that begins with `http_`, `arg_` or `cookie_`. A location without a regex leaves
+  `$1` as it is, so a `server_name` capture can be used in `location /`; the groups
+  of a regex location do not replace it there after an internal redirect. `$1` is always
+  one digit: `$1_api` and `$12` are `$1` followed by text. Regular expressions
+  are Go's (RE2): no lookaround or backreferences
 - **FastCGI variables**: `$document_root` `$realpath_root` `$request_filename`
   `$fastcgi_script_name` `$fastcgi_path_info` `$https` `$content_type`
   `$content_length` `$remote_port` `$remote_user` `$server_name` `$server_addr`
   `$server_port`
 - **rewrite**: `last`/`break`/`redirect`/`permanent` flags, `$1`-`$9` captures,
   the `?` query-merge / trailing-`?` drop behavior matches nginx; `last` re-runs
-  location matching (bounded to 10 cycles)
+  location matching (bounded to 10 cycles). Only a `?` you write starts the query
+  string: one that a client sends as `%3F` stays in the path, and captured text is
+  encoded where it is put into the query string or a redirect
 - **try_files**: `try_files $uri $uri/ /fallback;`, last item is an internal
   redirect or a `=404`-style status — ready for SPAs. The redirect may carry its
   own query string (`/index.php?$query_string`), which replaces the request's.
@@ -574,6 +641,8 @@ same address; hostnames are compared as written, so changing `localhost:80` to
   `Set-Cookie`/`Authorization` requests are not cached; of several `Cache-Control`
   lines the most restrictive applies; responses carry
   `X-Cache-Status: HIT|MISS|BYPASS` (`BYPASS` means the recording budget is full).
+  Each client `Host` has entries of its own. A request with `Range` goes to the
+  backend past the cache, and a 206 is never stored.
   Kept across reloads, cold after a restart (index not persisted), and
   `Vary` selects independent variants by request header. GET and HEAD share
   entries, only GET populates them, and `Vary: *` is never cached.
@@ -620,7 +689,9 @@ same address; hostnames are compared as written, so changing `localhost:80` to
 - **named location `@name`**: with `try_files $uri @backend` for "static first,
   fall back to proxy"
 - **map + `$upstream_addr`**: variable system extended with mapped variables and
-  the served backend address, usable in `log_format`
+  the served backend address, usable in `log_format`. A value can contain
+  variables; behind a regex, also its captures, which are only visible there and do
+  not replace the request's `$1` (in nginx they do). The first matching regex wins, in YAML as well
 - **upstream health**: `max_fails` / `fail_timeout` sliding-window failure count,
   `backup` nodes, `down` manual removal, counter reset on success
 - **proxy_redirect / proxy_hide_header / proxy_pass_header**: rewrite the upstream
@@ -642,6 +713,79 @@ same address; hostnames are compared as written, so changing `localhost:80` to
   closing quote
 - Unknown directives are warned and ignored, so a real nginx.conf mostly runs
   as-is
+
+## Replacing text in responses
+
+`sub_filter` replaces text in response bodies, whether they come from a proxied
+backend, PHP or a file. It takes fixed text as in nginx, and also regular expressions:
+
+```nginx
+location / {
+    proxy_pass http://app;
+    sub_filter 'http://internal.local' 'https://$host';               # fixed text, any case
+    sub_filter 'https?://([a-z0-9-]+)\.inner\.local' 'https://$1.$host' regex;
+    sub_filter '</head>' '<script src="/stats.js"></script></head>' exact;
+    subs_filter '\bv(?<ver>\d+)\b' 'version $ver' ri;                # nginx substitutions module
+    sub_filter_once off;                                              # default on
+    sub_filter_types text/css application/javascript;                 # besides text/html
+}
+```
+
+```yaml
+- path: /
+  proxy_pass: http://app
+  sub_filters:                      # a list, or a single {from, to}
+    - {from: "http://internal.local", to: "https://$host"}
+    - {from: 'https?://([a-z0-9-]+)\.inner\.local', to: "https://$1.$host", regex: true}
+    - {from: "</head>", to: '<script src="/stats.js"></script></head>', match: exact}
+    - {from: '\bv(?<ver>\d+)\b', to: "version $ver", match: regex_i, once: false}
+  sub_filter_once: false
+  sub_filter_types: [text/css, application/javascript]
+```
+
+| Kind | `sub_filter` | `subs_filter` flags | YAML |
+|---|---|---|---|
+| fixed text, any case | no flag | `i` | default, or `match: sub_i` |
+| fixed text, exact case | `exact` (or `case_sensitive`) | none | `match: exact`, or `case_insensitive: false` |
+| regular expression | `regex` | `r` | `regex: true`, or `match: regex` |
+| regular expression, any case | `regex_i` | `ri` | `match: regex_i`, or `regex: true` with `case_insensitive: true` |
+
+- **Once or all**: `sub_filter_once` applies to every rule without a setting of its
+  own. `subs_filter` replaces all occurrences unless it has the flag `o`; `g` is the
+  default. In YAML, `once` sets it for one rule.
+- **Order**: rules apply one after another, each to the result of the one before.
+  A rule does not search its own replacements again.
+- **Inheritance**: http → server → location. A scope with a rule of its own drops
+  all outer rules, `sub_filter` and `subs_filter` alike. The other three
+  settings are inherited one by one.
+- **Variables** work in the replacement, not in the pattern. With fixed text,
+  `$1` is a capture of the request (`server_name`, `location`, `rewrite`). With a
+  regular expression, `$1`-`$9` and named groups are those of its own match, and
+  every other name is a request variable. Values are inserted as they are:
+  do not put `$arg_*`, `$uri` and other text the client chooses into HTML.
+- **Types**: `text/html` always, plus `sub_filter_types` (`*` = every type); there is
+  no `subs_filter_types`. "Any case" means ASCII letters for fixed text, as in nginx,
+  and all letters for a regular expression.
+- **Compression**: compressed text cannot be searched. While a location has a rule,
+  the backend therefore gets no `Accept-Encoding` (`HTTP_ACCEPT_ENCODING` for PHP), and
+  `gzip on` compresses the result for the client. With a `proxy_set_header
+  Accept-Encoding` of your own, that one is sent. A response that is compressed all
+  the same, such as a `gzip_static` file, is not changed.
+- **Cache**: `proxy_cache` and `fastcgi_cache` keep the original; each hit is
+  replaced anew, so the result may depend on `$host`. Entries a backend compressed
+  before the first rule was added stay unchanged until they expire.
+- **Headers**: a response that is searched loses `Content-Length`, `Accept-Ranges`,
+  `ETag` and, unless `sub_filter_last_modified on`, `Last-Modified`.
+- **Ranges**: a location with a rule ignores `Range` and `If-Range` and always answers
+  with the whole response, whatever its type, since a part of the original would
+  get around the replacement. Serve large downloads and videos from another location.
+- **Left alone**: 204 and 304 responses, a 206 that a backend sends unasked, WebSocket
+  connections, and crest's built-in error pages.
+- **Memory**: fixed text is replaced while the response streams through, whatever
+  its size. If any rule is a regular expression, the response is held back until
+  it is complete, at most 10 MiB. A larger one is sent unchanged and logged as a
+  warning, and so is an event stream (`text/event-stream`), which has no end. With `*`
+  as a type, keep other endless streams out of such a location.
 
 ## Limitations and roadmap
 
@@ -689,7 +833,7 @@ By default the script uses
 `WIN7_GOROOT=/path/to/go1.20.14 ./build.sh` to use another installation.
 The other three targets continue using `go` from PATH. No global SDK settings
 are changed; a missing or incorrect Win7 SDK stops the script before building.
-Build outputs default to `dist/`. Use `OUTPUT_DIR=dist/v1.7.0 ./build.sh` for
+Build outputs default to `dist/`. Use `OUTPUT_DIR=dist/v1.8.0 ./build.sh` for
 a versioned directory. Download packaged binaries from
 [GitHub Releases](https://github.com/xy-xxy/crest/releases); release binaries
 and checksums are no longer tracked at the repository root.

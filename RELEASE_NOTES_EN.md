@@ -4,6 +4,57 @@ A drop-in nginx alternative written in Go: single binary, zero runtime
 dependencies, natively compatible with `nginx.conf`, plus a cleaner YAML config
 format and a built-in browser admin console.
 
+## v1.8.0 — 2026-12-31
+
+- Added regex capture variables (`$1`–`$9` and named capture groups) and dynamic
+  `proxy_pass` variable expansion across both `nginx.conf` and YAML (no `resolver`
+  directive required):
+  - Regex `server_name`, regex `location`, `rewrite`, and `map` rules populate
+    `$1`–`$9` (including `${1}` braced syntax, also supported in `log_format`) as
+    well as PCRE-style named capture groups `(?<name>...)` / `(?P<name>...)`.
+    Built-in request variables (`$host`, `$arg_*`, `$http_*`, `$cookie_*`, etc.)
+    and `map` targets cannot be shadowed by identically named captures; regex
+    `server_name` expressions preserve escape classes (`\S`/`\D`/`\W`), and YAML
+    `map` cases preserve declaration order.
+  - `proxy_pass` supports per-request variable expansion (e.g.
+    `https://node$1.example.com/$2`, `http://127.0.0.1:900$1`, `http://$backend`),
+    dynamically dialing hostnames or routing into configured `upstream`
+    load-balancing pools. HTTPS sends the expanded logical hostname (or `upstream`
+    name, matching nginx's default) as TLS SNI and verifies certificates against it
+    when `proxy_ssl_verify` is enabled; concurrent dial limits are isolated per
+    backend address.
+  - Hardened dynamic URL expansion against SSRF and parameter/path injection:
+    validates `scheme`, `host[:port]`, `path`, and `query` components separately
+    with decoded-source tracking, blocking `%23` (`#`), `%3F` (`?`), `%40` (`@`),
+    TLD suffix extensions (alphabetic, Punycode, and Unicode combining TLDs), and
+    fixed-port continuations; preserves decoded `%3F` inside `rewrite` path
+    replacements; validates `Host` headers (including malformed IDNA names) before
+    upstream selection so invalid client `Host` values cannot trip `MarkDown` across
+    an upstream pool; isolates `proxy_cache` keys by canonical resolved target URL
+    and bypasses cache lookups on invalid targets.
+- Added response body substring and regular-expression replacement (`sub_filter` /
+  `subs_filter`, inherited across `http` / `server` / `location` in both
+  `nginx.conf` and YAML `sub_filters`):
+  - Supports chained fixed-string rules (case-insensitive ASCII by default, or
+    `exact` case-sensitive) and regular-expression rules (`regex` / `regex_i`, or
+    `subs_filter` flags `r`/`i`/`o`/`g`) alongside `sub_filter_once`,
+    `sub_filter_types`, and `sub_filter_last_modified`. Replacement templates
+    expand request variables, and regex rules also resolve their own `$1`–`$9` and
+    named capture groups.
+  - Pure fixed-string rules stream in constant memory via a sliding overlap window
+    across chunk boundaries; rule sets containing regular expressions use Go's
+    linear-time RE2 engine with a `10 MiB` bounded buffer (oversized responses and
+    `text/event-stream` SSE log a warning and pass through unchanged without
+    excessive memory growth).
+  - Automatic compression, cache, and `Range` coordination: routes with active
+    replacement rules suppress implicit upstream `Accept-Encoding` (and FastCGI
+    `HTTP_ACCEPT_ENCODING`) so responses arrive uncompressed and can be
+    re-compressed by outer `gzip`; runs outside `proxy_cache` / `fastcgi_cache` so
+    per-request variables like `$host` evaluate fresh on cache hits; strips client
+    `Range` / `If-Range` headers on filtered routes so partial requests cannot
+    bypass replacement, and prevents `206 Partial Content` responses from poisoning
+    shared full-`GET` cache entries.
+
 ## v1.7.0 — 2026-12-29
 
 - Added native FastCGI v1 client support for serving PHP applications via

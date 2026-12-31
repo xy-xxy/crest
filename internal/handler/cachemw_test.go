@@ -3,6 +3,7 @@ package handler
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -346,5 +347,46 @@ func TestWrapCacheSkipsInternalErrors(t *testing.T) {
 	if ttl := cacheTTL(502, http.Header{InternalErrorHeader: {"1"}, "Cache-Control": {"max-age=60"}},
 		[]CacheValid{{Codes: map[int]bool{-1: true}, TTL: time.Minute}}); ttl != 0 {
 		t.Errorf("cacheTTL of an internal error = %v, want 0", ttl)
+	}
+}
+
+// A part of a response must not be stored as the whole, nor answer for it.
+func TestWrapCacheLeavesRangesOut(t *testing.T) {
+	c, err := cache.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	hits := 0
+	h := WrapCache(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		w.Header().Set("Cache-Control", "max-age=60")
+		if r.URL.Path == "/always-206" || r.Header.Get("Range") != "" {
+			w.WriteHeader(http.StatusPartialContent)
+			io.WriteString(w, "part")
+			return
+		}
+		io.WriteString(w, "whole")
+	}), c, []CacheValid{{Codes: map[int]bool{-1: true, 206: true}, TTL: time.Minute}})
+	for i, step := range []struct {
+		path, rng, status, body string
+		code, hits              int
+	}{
+		{"/a", "bytes=0-3", "", "part", 206, 1},
+		{"/a", "", "MISS", "whole", 200, 2},
+		{"/a", "bytes=0-3", "", "part", 206, 3}, // not cut out of the entry
+		{"/a", "", "HIT", "whole", 200, 3},
+		{"/always-206", "", "MISS", "part", 206, 4},
+		{"/always-206", "", "MISS", "part", 206, 5},
+	} {
+		r := httptest.NewRequest("GET", step.path, nil)
+		if step.rng != "" {
+			r.Header.Set("Range", step.rng)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if got := w.Header().Get("X-Cache-Status"); w.Code != step.code || w.Body.String() != step.body || got != step.status || hits != step.hits {
+			t.Errorf("step %d: got %d %q %q after %d requests, want %+v", i, w.Code, w.Body, got, hits, step)
+		}
 	}
 }

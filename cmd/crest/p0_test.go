@@ -314,6 +314,57 @@ http {
 	}
 }
 
+func TestTestConfigFileDynamicProxyPass(t *testing.T) {
+	for _, c := range []struct {
+		url string
+		ok  bool
+	}{
+		{"https://node$1.example.com$2", true}, {"http://$backend", true},
+		{"ftp://$1", false}, {"$1.example.com", false}, {"http://$1/%zz", false},
+	} {
+		for name, conf := range map[string]string{
+			"c.conf": "http { server { listen 127.0.0.1:18099; location ~ ^/svc([1-8])(/.*)?$ { proxy_pass " + c.url + "; } } }",
+			"c.yml": "http:\n  servers:\n    - listen: [\"127.0.0.1:18099\"]\n      locations:\n" +
+				"        - {path: '^/svc([1-8])(/.*)?$', match: regex, proxy_pass: '" + c.url + "'}\n",
+		} {
+			file := filepath.Join(t.TempDir(), name)
+			if err := os.WriteFile(file, []byte(conf), 0644); err != nil {
+				t.Fatal(err)
+			}
+			var out, errOut strings.Builder
+			if err := testConfigFile(file, &out, &errOut); (err == nil) != c.ok {
+				t.Errorf("%s with %s: %v %s", name, c.url, err, errOut.String())
+			}
+		}
+	}
+}
+
+func TestTestConfigFileSubFilter(t *testing.T) {
+	for _, c := range []struct{ nginx, yaml, want string }{
+		{`sub_filter a b; subs_filter '(?<n>x+)' '$n' r;`, `[{from: a, to: b}, {from: '(?<n>x+)', to: $n, regex: true}]`, ""},
+		{`sub_filter '(x' b regex;`, `[{from: '(x', to: b, regex: true}]`, "invalid regex"},
+		{`sub_filter '' b;`, `[{from: '', to: b}]`, "empty"},
+		{`sub_filter a b nocase;`, `[{from: a, to: b, match: nocase}]`, "unknown"},
+	} {
+		for name, conf := range map[string]string{
+			"c.conf": "http { server { listen 127.0.0.1:18099; location / { return 204; " + c.nginx + " } } }",
+			"c.yml": "http:\n  servers:\n    - listen: [\"127.0.0.1:18099\"]\n      locations:\n" +
+				"        - {path: /, return: {code: 204}, sub_filters: " + c.yaml + "}\n",
+		} {
+			file := filepath.Join(t.TempDir(), name)
+			if err := os.WriteFile(file, []byte(conf), 0644); err != nil {
+				t.Fatal(err)
+			}
+			var out, errOut strings.Builder
+			err := testConfigFile(file, &out, &errOut)
+			msg := fmt.Sprint(err, errOut.String())
+			if (err == nil) != (c.want == "") || !strings.Contains(msg, c.want) {
+				t.Errorf("%s with %s: %s", name, c.nginx, msg)
+			}
+		}
+	}
+}
+
 func makeTestAuth(token string) func(http.HandlerFunc) http.HandlerFunc {
 	return func(h http.HandlerFunc) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {

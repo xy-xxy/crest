@@ -8,6 +8,43 @@ import (
 	"time"
 )
 
+func TestAccessLogCaptureVariables(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "a.log")
+	l, err := OpenAccess(file, "$1_x $12 $Tenant $status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.Log(AccessRecord{Status: 200, Extra: func(name string) (string, bool) { return "<" + name + ">", true }})
+	l.Close()
+	if got, _ := os.ReadFile(file); string(got) != "<1>_x <1>2 <Tenant> 200\n" {
+		t.Errorf("got %q", got)
+	}
+}
+
+func TestAccessLogBracedVariables(t *testing.T) {
+	extra := func(name string) (string, bool) { return "<" + name + ">", true }
+	for format, want := range map[string]string{
+		"${1}0 ${host}_x ${status}ms":       "<1>0 a.test_x 200ms",
+		"$1${1}$host${host}":                "<1><1>a.testa.test",
+		"${12} ${Tenant}":                   "<12> <Tenant>",
+		"${host":                            "${host",
+		"$host ${ $status":                  "a.test ${ 200",
+		"${} $ {host} $":                    "${} $ {host} $",
+		"{\"h\":\"${host}\",\"s\":$status}": "{\"h\":\"a.test\",\"s\":200}",
+	} {
+		file := filepath.Join(t.TempDir(), "a.log")
+		l, err := OpenAccess(file, format)
+		if err != nil {
+			t.Fatal(err)
+		}
+		l.Log(AccessRecord{Status: 200, Host: "a.test", Extra: extra})
+		l.Close()
+		if got, _ := os.ReadFile(file); string(got) != want+"\n" {
+			t.Errorf("%s: got %q, want %q", format, got, want)
+		}
+	}
+}
+
 func TestSplitAccessLog(t *testing.T) {
 	dir := t.TempDir()
 	sp := filepath.Join(dir, "success.log")

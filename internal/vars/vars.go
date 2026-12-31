@@ -29,6 +29,8 @@ type requestSlot struct {
 	redirects int
 	limits    Limits
 	client    http.ResponseWriter // the server's own, for SetReadDeadline
+	captures  captures
+	maps      map[string]bool // map variables being evaluated
 }
 
 func slotOf(r *http.Request) *requestSlot {
@@ -38,7 +40,7 @@ func slotOf(r *http.Request) *requestSlot {
 
 // WithExtras attaches an optional per-request resolver (e.g. map variables)
 // and the mutable slot for $upstream_addr and $realip_remote_* to the request.
-func WithExtras(r *http.Request, resolve func(string) (string, bool)) *http.Request {
+func WithExtras(r *http.Request, resolve func(string) ([]Piece, bool)) *http.Request {
 	ctx := r.Context()
 	if resolve != nil {
 		ctx = context.WithValue(ctx, resolverKey, resolve)
@@ -148,6 +150,31 @@ func SetReadDeadline(r *http.Request, t time.Time) error {
 	return http.NewResponseController(s.client).SetReadDeadline(t)
 }
 
+// EnterMap marks a map variable of r as being evaluated, until LeaveMap. It
+// returns false if it already is: maps that refer to each other would recurse
+// without end.
+func EnterMap(r *http.Request, name string) bool {
+	s := slotOf(r)
+	if s == nil {
+		return true // no resolver either, so nothing can recurse
+	}
+	if s.maps[name] {
+		return false
+	}
+	if s.maps == nil {
+		s.maps = map[string]bool{}
+	}
+	s.maps[name] = true
+	return true
+}
+
+// LeaveMap ends what EnterMap began.
+func LeaveMap(r *http.Request, name string) {
+	if s := slotOf(r); s != nil {
+		delete(s.maps, name)
+	}
+}
+
 func peerAddr(r *http.Request) string {
 	if RealIPSet(r) {
 		return slotOf(r).peer
@@ -156,105 +183,127 @@ func peerAddr(r *http.Request) string {
 }
 
 // Value resolves one variable name (without the $) against a request.
-// Unknown variables resolve to "", matching nginx's unset behavior.
+// Unknown variables resolve to "", matching nginx's unset behavior. A named
+// capture group cannot replace a map or a built-in variable of the same name: the
+// client would choose what $host or $http_x_user is.
 func Value(r *http.Request, name string) string {
-	if fn, ok := r.Context().Value(resolverKey).(func(string) (string, bool)); ok {
-		if v, hit := fn(name); hit {
+	if groupNumber(name) == 0 {
+		if pieces, ok := mapped(r, name); ok {
+			v, _ := Join(pieces)
+			return v
+		}
+		if v, ok := builtin(r, name); ok {
 			return v
 		}
 	}
+	v, _ := capture(r, name)
+	return v
+}
+
+// mapped resolves a map variable.
+func mapped(r *http.Request, name string) (pieces []Piece, ok bool) {
+	if fn, ok := r.Context().Value(resolverKey).(func(string) ([]Piece, bool)); ok {
+		return fn(name)
+	}
+	return nil, false
+}
+
+// builtin resolves the variables every request has. All names that begin with
+// http_, arg_ or cookie_ are among them, be it with an empty value.
+func builtin(r *http.Request, name string) (value string, ok bool) {
+	switch {
+	case strings.HasPrefix(name, "arg_"):
+		return r.URL.Query().Get(name[len("arg_"):]), true
+	case strings.HasPrefix(name, "cookie_"):
+		if c, err := r.Cookie(name[len("cookie_"):]); err == nil {
+			return c.Value, true
+		}
+		return "", true
+	case name == "http_host":
+		return r.Host, true // not in r.Header
+	case strings.HasPrefix(name, "http_"):
+		return r.Header.Get(strings.ReplaceAll(name[len("http_"):], "_", "-")), true
+	}
 	switch name {
 	case "upstream_addr":
-		return UpstreamAddr(r)
+		return UpstreamAddr(r), true
 	case "uri", "document_uri":
-		return r.URL.Path
+		return r.URL.Path, true
 	case "request_uri":
 		// server requests carry origin-form ("/x?y"); fall back for
 		// client-style requests where RequestURI is an absolute URL
 		if strings.HasPrefix(r.RequestURI, "/") {
-			return r.RequestURI
+			return r.RequestURI, true
 		}
 		uri := r.URL.Path
 		if r.URL.RawQuery != "" {
 			uri += "?" + r.URL.RawQuery
 		}
-		return uri
+		return uri, true
 	case "args", "query_string":
-		return r.URL.RawQuery
+		return r.URL.RawQuery, true
 	case "is_args":
 		if r.URL.RawQuery != "" {
-			return "?"
+			return "?", true
 		}
-		return ""
+		return "", true
 	case "host":
-		return strings.ToLower(hostOnly(r.Host))
-	case "http_host":
-		return r.Host
+		return strings.ToLower(hostOnly(r.Host)), true
 	case "remote_addr", "binary_remote_addr":
-		return hostOnly(r.RemoteAddr)
+		return hostOnly(r.RemoteAddr), true
 	case "realip_remote_addr":
-		return hostOnly(peerAddr(r))
+		return hostOnly(peerAddr(r)), true
 	case "realip_remote_port":
 		_, port, _ := net.SplitHostPort(peerAddr(r))
-		return port
+		return port, true
 	case "remote_port":
 		// port 0 means real_ip replaced the address and the port is unknown
 		if _, port, _ := net.SplitHostPort(r.RemoteAddr); port != "0" {
-			return port
+			return port, true
 		}
-		return ""
+		return "", true
 	case "remote_user":
 		user, _, _ := r.BasicAuth()
-		return user
+		return user, true
 	case "request_method":
-		return r.Method
+		return r.Method, true
 	case "content_type":
-		return r.Header.Get("Content-Type")
+		return r.Header.Get("Content-Type"), true
 	case "content_length":
-		return contentLength(r)
+		return contentLength(r), true
 	case "https":
 		if r.TLS != nil {
-			return "on"
+			return "on", true
 		}
-		return ""
+		return "", true
 	case "server_name":
 		if s := slotOf(r); s != nil {
-			return s.server
+			return s.server, true
 		}
-		return ""
+		return "", true
 	case "server_addr", "server_port":
 		addr, port := localAddr(r)
 		if name == "server_addr" {
-			return addr
+			return addr, true
 		}
-		return port
+		return port, true
 	case "document_root", "realpath_root", "request_filename", "fastcgi_script_name", "fastcgi_path_info":
-		return locationValue(r, name)
+		return locationValue(r, name), true
 	case "scheme":
 		if r.TLS != nil {
-			return "https"
+			return "https", true
 		}
-		return "http"
+		return "http", true
 	case "server_protocol":
-		return r.Proto
+		return r.Proto, true
 	case "proxy_add_x_forwarded_for":
 		ip := hostOnly(r.RemoteAddr)
 		if prior := r.Header.Get("X-Forwarded-For"); prior != "" {
-			return prior + ", " + ip
+			return prior + ", " + ip, true
 		}
-		return ip
+		return ip, true
 	}
-	switch {
-	case strings.HasPrefix(name, "http_"):
-		return r.Header.Get(strings.ReplaceAll(name[len("http_"):], "_", "-"))
-	case strings.HasPrefix(name, "arg_"):
-		return r.URL.Query().Get(name[len("arg_"):])
-	case strings.HasPrefix(name, "cookie_"):
-		if c, err := r.Cookie(name[len("cookie_"):]); err == nil {
-			return c.Value
-		}
-	}
-	return ""
+	return "", false
 }
 
 // Request adapts a request into a resolver for Template.Expand.
@@ -262,14 +311,15 @@ func Request(r *http.Request) func(string) string {
 	return func(name string) string { return Value(r, name) }
 }
 
-type seg struct {
-	lit string
-	v   string
+// Segment is one piece of a template: a variable if Var is set, else a literal.
+type Segment struct {
+	Lit string
+	Var string
 }
 
 // Template is a string with $var / ${var} references pre-split for expansion.
 type Template struct {
-	segs []seg
+	segs []Segment
 	raw  string
 }
 
@@ -282,10 +332,10 @@ func Parse(s string) *Template {
 			name, next := scanName(s, i+1)
 			if name != "" {
 				if len(lit) > 0 {
-					t.segs = append(t.segs, seg{lit: string(lit)})
+					t.segs = append(t.segs, Segment{Lit: string(lit)})
 					lit = nil
 				}
-				t.segs = append(t.segs, seg{v: name})
+				t.segs = append(t.segs, Segment{Var: name})
 				i = next
 				continue
 			}
@@ -294,7 +344,7 @@ func Parse(s string) *Template {
 		i++
 	}
 	if len(lit) > 0 {
-		t.segs = append(t.segs, seg{lit: string(lit)})
+		t.segs = append(t.segs, Segment{Lit: string(lit)})
 	}
 	return t
 }
@@ -306,6 +356,10 @@ func scanName(s string, i int) (name string, next int) {
 			return "", i
 		}
 		return s[i+1 : i+j], i + j + 1
+	}
+	if isGroupDigit(s[i]) {
+		// $1-$9 always name a capture group, whatever follows: "$1_api"
+		return s[i : i+1], i + 1
 	}
 	j := i
 	for j < len(s) && isNameChar(s[j]) {
@@ -322,15 +376,36 @@ func isNameChar(c byte) bool {
 }
 
 func (t *Template) Expand(resolve func(string) string) string {
+	if len(t.segs) == 1 && t.segs[0].Var == "" {
+		return t.segs[0].Lit
+	}
 	var b strings.Builder
 	for _, s := range t.segs {
-		if s.v == "" {
-			b.WriteString(s.lit)
+		if s.Var == "" {
+			b.WriteString(s.Lit)
 		} else {
-			b.WriteString(resolve(s.v))
+			b.WriteString(resolve(s.Var))
 		}
 	}
 	return b.String()
+}
+
+// Segments returns the pieces of the template, for callers that must know which
+// parts of the result came from variables. They must not be modified.
+func (t *Template) Segments() []Segment { return t.segs }
+
+// SplitURL splits a URL template at the delimiters written in it, before any
+// variable is expanded: a value can then not move the end of the host. uri
+// includes its leading "/" or "?" and may be empty. ok is false without "://".
+func SplitURL(raw string) (scheme, authority, uri string, ok bool) {
+	scheme, rest, ok := strings.Cut(raw, "://")
+	if !ok {
+		return "", "", "", false
+	}
+	if i := strings.IndexAny(rest, "/?"); i >= 0 {
+		return scheme, rest[:i], rest[i:], true
+	}
+	return scheme, rest, "", true
 }
 
 func (t *Template) Raw() string { return t.raw }

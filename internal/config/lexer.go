@@ -61,6 +61,24 @@ func nginxUnescape(s string) string {
 	return b.String()
 }
 
+// bracedVarLen returns the length of the "{name}" behind the "$" rs starts with, or
+// 0 if there is none. Otherwise "http://node${1}.example" would end at the brace.
+func bracedVarLen(rs []rune) int {
+	if len(rs) < 2 || rs[1] != '{' {
+		return 0
+	}
+	for i, c := range rs[2:] {
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9', c == '_':
+		case c == '}' && i > 0:
+			return i + 2
+		default:
+			return 0
+		}
+	}
+	return 0
+}
+
 func lex(src string) ([]token, error) {
 	var toks []token
 	line := 1
@@ -124,6 +142,9 @@ func lex(src string) ([]token, error) {
 				if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' ||
 					ch == ';' || ch == '{' || ch == '}' || ch == '#' {
 					break
+				}
+				if ch == '$' {
+					i += bracedVarLen(rs[i:]) // the braces of ${name} are part of the word
 				}
 				i++
 			}

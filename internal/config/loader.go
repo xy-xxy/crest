@@ -2,7 +2,6 @@ package config
 
 import (
 	"fmt"
-	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -93,6 +92,7 @@ type HTTP struct {
 	GzipStatic           *bool
 	RealIP               RealIP
 	FastCGI              FastCGI
+	SubFilter            SubFilter
 }
 
 // Expires is a parsed "expires" directive (ngx_http_headers_module).
@@ -209,6 +209,7 @@ type Server struct {
 	GzipStatic           *bool
 	RealIP               RealIP
 	FastCGI              FastCGI
+	SubFilter            SubFilter
 	ValidReferers        []string
 	Line                 int
 }
@@ -260,6 +261,7 @@ type Location struct {
 	GzipStatic           *bool
 	RealIP               RealIP
 	FastCGI              FastCGI
+	SubFilter            SubFilter
 	ValidReferers        []string
 	Line                 int
 }
@@ -577,6 +579,10 @@ func loadHTTP(cfg *Config, block []Directive) (*HTTP, error) {
 			if err := parseFastCGI(&h.FastCGI, d); err != nil {
 				return nil, err
 			}
+		case "sub_filter", "subs_filter", "sub_filter_once", "sub_filter_types", "sub_filter_last_modified":
+			if err := parseSubFilter(&h.SubFilter, d); err != nil {
+				return nil, err
+			}
 		case "limit_req_zone":
 			name, z, err := parseLimitReqZone(d)
 			if err != nil {
@@ -809,6 +815,10 @@ func loadServer(cfg *Config, sd *Directive) (*Server, error) {
 			if err := parseFastCGI(&s.FastCGI, d); err != nil {
 				return nil, err
 			}
+		case "sub_filter", "subs_filter", "sub_filter_once", "sub_filter_types", "sub_filter_last_modified":
+			if err := parseSubFilter(&s.SubFilter, d); err != nil {
+				return nil, err
+			}
 		case "limit_req":
 			u, err := parseLimitReqUse(d)
 			if err != nil {
@@ -989,9 +999,9 @@ func loadServer(cfg *Config, sd *Directive) (*Server, error) {
 }
 
 // loadLocation parses one location block, flattening nested locations into
-// the returned slice. Nested locations inherit root/index and the real_ip and
-// fastcgi directives from their parent when unset. The first element is always the
-// location itself.
+// the returned slice. Nested locations inherit root/index and the real_ip,
+// fastcgi and sub_filter directives from their parent when unset. The first element
+// is always the location itself.
 func loadLocation(cfg *Config, ld *Directive) ([]*Location, error) {
 	loc := &Location{Line: ld.Line}
 	switch len(ld.Args) {
@@ -1030,9 +1040,8 @@ func loadLocation(cfg *Config, ld *Directive) ([]*Location, error) {
 			if len(d.Args) != 1 {
 				return nil, errDirective(d, "needs exactly one argument")
 			}
-			u, err := url.Parse(d.Args[0])
-			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-				return nil, errDirective(d, fmt.Sprintf("invalid proxy_pass URL %q", d.Args[0]))
+			if err := checkProxyPass(d.Args[0]); err != nil {
+				return nil, errDirective(d, err.Error())
 			}
 			loc.ProxyPass = d.Args[0]
 		case "fastcgi_pass":
@@ -1078,6 +1087,10 @@ func loadLocation(cfg *Config, ld *Directive) ([]*Location, error) {
 			"fastcgi_intercept_errors", "fastcgi_hide_header", "fastcgi_pass_header",
 			"fastcgi_keep_conn", "fastcgi_cache", "fastcgi_cache_valid":
 			if err := parseFastCGI(&loc.FastCGI, d); err != nil {
+				return nil, err
+			}
+		case "sub_filter", "subs_filter", "sub_filter_once", "sub_filter_types", "sub_filter_last_modified":
+			if err := parseSubFilter(&loc.SubFilter, d); err != nil {
 				return nil, err
 			}
 		case "limit_req":
@@ -1275,6 +1288,7 @@ func loadLocation(cfg *Config, ld *Directive) ([]*Location, error) {
 			}
 			k.RealIP = k.RealIP.Inherit(loc.RealIP)
 			k.FastCGI = k.FastCGI.Inherit(loc.FastCGI)
+			k.SubFilter = k.SubFilter.Inherit(loc.SubFilter)
 			if k.FastCGISplitPath == "" {
 				k.FastCGISplitPath = loc.FastCGISplitPath
 			}

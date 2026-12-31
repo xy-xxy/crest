@@ -12,7 +12,9 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -162,6 +164,10 @@ type Options struct {
 	Console io.Writer
 	// LogRotate optionally overrides cfg.LogRotate for file logs.
 	LogRotate *logging.RotateOptions
+
+	// dial replaces the dialer of proxy_pass in tests, which have no DNS names
+	// of their own.
+	dial func(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
 // ResolveLogRotate merges cfg's log_rotate settings with built-in defaults.
@@ -358,6 +364,11 @@ func (inst *Instance) setupHTTP(h *config.HTTP) (*Instance, error) {
 		}
 	}
 
+	// Reported even if every server or location has rules of its own.
+	if _, err := inst.newSubFilter(h.SubFilter); err != nil {
+		return nil, err
+	}
+
 	pools := buildPools(h.Upstreams)
 
 	inst.reqLimiters = map[string]*limiter.ReqLimiter{}
@@ -531,6 +542,11 @@ func (i *Instance) buildVHost(sv *config.Server, pools map[string]upstream.Pool)
 		index = []string{"index.html"}
 	}
 
+	sub, err := i.newSubFilter(sv.SubFilter.Inherit(h.SubFilter))
+	if err != nil {
+		return nil, err
+	}
+
 	v := &vhost{cfg: sv, serverName: primaryServerName(sv)}
 	var routes []*route
 	hasPlainRoot := false
@@ -548,6 +564,7 @@ func (i *Instance) buildVHost(sv *config.Server, pools map[string]upstream.Pool)
 		// nginx serves unmatched requests from the server context
 		st := &handler.Static{Root: root, Prefix: "/", Index: index, Autoindex: boolOr(sv.Autoindex, i.cfg.HTTP.Autoindex), GzipStatic: boolOr(sv.GzipStatic, i.cfg.HTTP.GzipStatic), ErrLog: i.errLog}
 		hd := wrapErrorOrigin(st, false, false)
+		hd = handler.WrapSubFilter(hd, sub)
 		hd = handler.WrapGzip(hd, resolveGzip(i.cfg.HTTP.Gzip, sv.Gzip, config.GzipSettings{}))
 		hd = wrapAddHeaders(hd, pickHeaders(i.cfg.HTTP.AddHeaders, sv.AddHeaders, nil))
 		hd = wrapExpires(hd, resolveExpires(i.cfg.HTTP.Expires, sv.Expires, nil))
@@ -640,10 +657,15 @@ func (i *Instance) buildRoute(v *vhost, loc *config.Location, pools map[string]u
 	if err != nil {
 		return nil, fmt.Errorf("location %q (line %d): %w", loc.Pattern, loc.Line, err)
 	}
-	hd, st, err := i.buildHandler(loc, sv, fc, pools, files, lv)
+	sub, err := i.newSubFilter(loc.SubFilter.Inherit(sv.SubFilter).Inherit(i.cfg.HTTP.SubFilter))
 	if err != nil {
 		return nil, fmt.Errorf("location %q (line %d): %w", loc.Pattern, loc.Line, err)
 	}
+	hd, st, err := i.buildHandler(loc, sv, fc, pools, files, lv, sub != nil)
+	if err != nil {
+		return nil, fmt.Errorf("location %q (line %d): %w", loc.Pattern, loc.Line, err)
+	}
+	proxy := hd // without what is wrapped around it below
 	// return wins over both in buildHandler
 	proxied := loc.ProxyPass != "" && loc.ReturnCode == 0
 	fastcgi := loc.FastCGIPass != "" && loc.ReturnCode == 0
@@ -689,7 +711,7 @@ func (i *Instance) buildRoute(v *vhost, loc *config.Location, pools map[string]u
 			if len(valids) == 0 {
 				valids = sv.CacheValids
 			}
-			hd = handler.WrapCache(hd, c, convertValids(valids))
+			hd = handler.WrapProxyCache(hd, c, convertValids(valids), proxy)
 		}
 	}
 	intercept := boolOr(loc.ProxyInterceptErrors, sv.ProxyInterceptErrors, i.cfg.HTTP.ProxyInterceptErrors)
@@ -707,6 +729,7 @@ func (i *Instance) buildRoute(v *vhost, loc *config.Location, pools map[string]u
 		intercept = boolOr(fc.InterceptErrors)
 	}
 	hd = wrapErrorOrigin(hd, proxied || fastcgi, intercept)
+	hd = handler.WrapSubFilter(hd, sub)
 	hd = handler.WrapGzip(hd, resolveGzip(i.cfg.HTTP.Gzip, sv.Gzip, loc.Gzip))
 	hd = wrapAddHeaders(hd, pickHeaders(i.cfg.HTTP.AddHeaders, sv.AddHeaders, loc.AddHeaders))
 	hd = wrapExpires(hd, resolveExpires(i.cfg.HTTP.Expires, sv.Expires, loc.Expires))
@@ -828,8 +851,9 @@ func (i *Instance) applyPolicies(h http.Handler, sv *config.Server, loc *config.
 }
 
 // buildHandler returns the terminal handler of a location, and its file mapping
-// if it has one: files itself, or nil for return and proxy_pass.
-func (i *Instance) buildHandler(loc *config.Location, sv *config.Server, fc config.FastCGI, pools map[string]upstream.Pool, files *handler.Static, lv *vars.Location) (http.Handler, *handler.Static, error) {
+// if it has one: files itself, or nil for return and proxy_pass. plainBody keeps
+// the backend from compressing its response.
+func (i *Instance) buildHandler(loc *config.Location, sv *config.Server, fc config.FastCGI, pools map[string]upstream.Pool, files *handler.Static, lv *vars.Location, plainBody bool) (http.Handler, *handler.Static, error) {
 	if loc.ReturnCode != 0 {
 		var arg *vars.Template
 		if loc.ReturnArg != "" {
@@ -857,10 +881,15 @@ func (i *Instance) buildHandler(loc *config.Location, sv *config.Server, fc conf
 		opts := handler.ProxyOptions{
 			Prefix: prefix, Headers: headers, Cookies: cookies,
 			Redirects: redirects, HideHeaders: loc.HideHeaders, PassHeaders: loc.PassHeaders,
-			NormalizePath: normalizeMatchPath,
+			NormalizePath: normalizeMatchPath, Dial: i.opts.dial, PlainBody: plainBody,
 		}
 		// upstream keepalive → backend idle-connection pool size
-		if u, err := url.Parse(loc.ProxyPass); err == nil && u.Port() == "" {
+		if strings.Contains(loc.ProxyPass, "$") {
+			opts.PoolKeepalive = map[string]int{}
+			for name, up := range i.cfg.HTTP.Upstreams {
+				opts.PoolKeepalive[name] = up.Keepalive
+			}
+		} else if u, err := url.Parse(loc.ProxyPass); err == nil && u.Port() == "" {
 			if up := i.cfg.HTTP.Upstreams[u.Hostname()]; up != nil {
 				opts.Keepalive = up.Keepalive
 			}
@@ -883,7 +912,7 @@ func (i *Instance) buildHandler(loc *config.Location, sv *config.Server, fc conf
 		return h, nil, err
 	}
 	if loc.FastCGIPass != "" {
-		h, err := i.newFastCGI(loc, sv, fc, pools, files, lv)
+		h, err := i.newFastCGI(loc, sv, fc, pools, files, lv, plainBody)
 		if files.Root == "" && files.Alias == "" {
 			files = nil // nothing try_files could check
 		}
@@ -1092,6 +1121,29 @@ func resolveGzip(h, s, l config.GzipSettings) *handler.GzipConfig {
 	return cfg
 }
 
+// newSubFilter compiles the replacements of a scope; nil without any.
+func (i *Instance) newSubFilter(sf config.SubFilter) (*handler.SubFilterConfig, error) {
+	if len(sf.Rules) == 0 {
+		return nil, nil
+	}
+	cfg := &handler.SubFilterConfig{LastModified: boolOr(sf.LastModified), Types: map[string]bool{}, ErrLog: i.errLog}
+	for _, t := range sf.Types {
+		cfg.Types[strings.ToLower(t)] = true
+	}
+	for _, r := range sf.Rules {
+		once := sf.Once == nil || *sf.Once
+		if r.Once != nil {
+			once = *r.Once
+		}
+		rule, err := handler.NewSubRule(r.From, r.To, r.Regex, r.IgnoreCase, once)
+		if err != nil {
+			return nil, fmt.Errorf("sub_filter (line %d): %w", r.Line, err)
+		}
+		cfg.Rules = append(cfg.Rules, rule)
+	}
+	return cfg, nil
+}
+
 func (i *Instance) openAccessLog(path, formatName string) (*logging.AccessLog, error) {
 	format, ok := i.cfg.HTTP.LogFormats[formatName]
 	if !ok {
@@ -1132,14 +1184,17 @@ func (a *AddrServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	rw := &respWriter{ResponseWriter: w}
 	if len(a.inst.maps) > 0 {
-		r = vars.WithExtras(r, func(name string) (string, bool) { return a.inst.lookupMap(name, r) })
+		r = vars.WithExtras(r, func(name string) ([]vars.Piece, bool) { return a.inst.lookupMap(name, r) })
 	} else {
 		r = vars.WithExtras(r, nil)
 	}
 	vars.SetClient(r, w)
 	var v *vhost
 	if g := a.selectGroup(r); g != nil {
-		v = g.match(r.Host)
+		var re *regexp.Regexp
+		var groups []string
+		v, re, groups = g.find(r.Host)
+		vars.SetCaptures(r, re, groups)
 	}
 	var protectActuator bool
 	var realip *realIP
@@ -1206,12 +1261,7 @@ func (a *AddrServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		Duration:     time.Since(start),
 		UpstreamAddr: vars.UpstreamAddr(r),
 		Extra: func(name string) (string, bool) {
-			if len(a.inst.maps) > 0 {
-				if v, ok := a.inst.lookupMap(name, r); ok {
-					return v, true
-				}
-			}
-			// other request-side vars ($arg_*, $http_*, $uri, …)
+			// request-side vars (map targets, $arg_*, $http_*, $uri, …)
 			return vars.Value(r, name), true
 		},
 	})
@@ -1239,12 +1289,13 @@ func (i *Instance) serveLocation(v *vhost, w http.ResponseWriter, r *http.Reques
 		if v.blockActuator && blockActuator(w, r) {
 			return
 		}
-		rt := v.locs.match(r.URL.Path)
+		rt, groups := v.locs.find(r.URL.Path)
 		if rt == nil {
 			http.NotFound(w, r)
 			return
 		}
 		vars.SetLocation(r, rt.vars)
+		vars.SetLocationCaptures(r, rt.re, groups)
 		switch applyRewrites(rt.rewrites, w, r) {
 		case rwDone:
 			return
@@ -1260,7 +1311,8 @@ func (i *Instance) serveLocation(v *vhost, w http.ResponseWriter, r *http.Reques
 	i.redirectCycle(w, r)
 }
 
-// serveNamed continues a request in the named location a try_files refers to.
+// serveNamed continues a request in the named location a try_files refers to,
+// with the captures of the location it comes from.
 func (i *Instance) serveNamed(v *vhost, name string, w http.ResponseWriter, r *http.Request) {
 	rt := v.locs.named[name]
 	if rt == nil {
@@ -1332,10 +1384,11 @@ func (a *AddrServer) serveErrorPage(v *vhost, w http.ResponseWriter, r *http.Req
 	if v.blockActuator && blockActuator(w, r2) {
 		return
 	}
-	if rt := v.locs.match(uri); rt != nil {
+	if rt, groups := v.locs.find(uri); rt != nil {
 		ew := &errorPageWriter{ResponseWriter: &statusOverrideWriter{ResponseWriter: w, code: code}}
 		vars.SetLocation(r2, nil) // forget what the original URI was split into
 		vars.SetLocation(r2, rt.vars)
+		vars.SetLocationCaptures(r2, rt.re, groups)
 		rt.handler.ServeHTTP(ew, r2)
 		if ew.intercepted == 0 {
 			return

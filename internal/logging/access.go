@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -222,9 +223,22 @@ func parseFormat(f string) []segment {
 	i := 0
 	for i < len(f) {
 		if f[i] == '$' {
+			if name := bracedName(f[i+1:]); name != "" {
+				if len(lit) > 0 {
+					segs = append(segs, segment{literal: string(lit)})
+					lit = nil
+				}
+				segs = append(segs, segment{varName: name})
+				i += len("${}") + len(name)
+				continue
+			}
 			j := i + 1
-			for j < len(f) && isVarChar(f[j]) {
-				j++
+			if j < len(f) && f[j] >= '1' && f[j] <= '9' {
+				j++ // $1-$9 are capture groups, whatever follows
+			} else {
+				for j < len(f) && isVarChar(f[j]) {
+					j++
+				}
 			}
 			if j > i+1 {
 				if len(lit) > 0 {
@@ -245,6 +259,19 @@ func parseFormat(f string) []segment {
 	return segs
 }
 
+// bracedName returns the name in a leading "{name}", as vars.Parse reads it. It is ""
+// if there is none or the brace is not closed; the text is then taken literally.
+func bracedName(s string) string {
+	if !strings.HasPrefix(s, "{") {
+		return ""
+	}
+	end := strings.IndexByte(s, '}')
+	if end < 0 {
+		return ""
+	}
+	return s[1:end]
+}
+
 func isVarChar(c byte) bool {
-	return c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_'
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_'
 }

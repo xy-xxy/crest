@@ -2,6 +2,17 @@
 
 本项目遵循语义化版本。
 
+## v1.8.0 — 2026-12-31
+
+- 新增正则捕获变量（`$1`～`$9` 与命名捕获组）及 `proxy_pass` 动态变量展开支持（双配置前端兼容，无需配置 `resolver`）：
+  - 正则 `server_name`、正则 `location`、`rewrite` 与 `map` 全面支持位置捕获 `$1`～`$9`（含 `${1}` 花括号写法，兼容 `log_format`）以及 PCRE 风格命名捕获组 `(?<name>...)` / `(?P<name>...)`；内置请求变量（如 `$host`、`$arg_*`、`$http_*`、`$cookie_*`）与 `map` 变量具备更高优先级，不会被同名正则捕获遮蔽；修复正则 `server_name` 此前整体转小写影响 `\S`/`\D`/`\W` 元字符的问题，并保持 YAML `map` 正则按书写顺序求值。
+  - `proxy_pass` 支持请求期动态变量展开（如 `https://node$1.example.com/$2`、`http://127.0.0.1:900$1`、`http://$backend`）：支持动态解析外部/内部域名或动态命中已配置的 `upstream` 负载均衡池；HTTPS 动态目标与 `upstream` 池统一按展开后的逻辑域名（或 `upstream` 名称，与 nginx 默认一致）发送 TLS SNI 并在 `proxy_ssl_verify on` 时校验证书；并发建连上限按实际后端地址隔离。
+  - 动态目标防 SSRF 与注入安全加固：对 `scheme`、`host[:port]`、`path` 与 `query` 分段校验并追踪解码变量来源，拦截通过 `%23`（`#`）、`%3F`（`?`）、`%40`（`@`）、顶级域名后缀续接（含字母 TLD、Punycode 与 Unicode 组合字符）或固定端口续接篡改目标主机的请求；修复 `rewrite` 捕获值含 `%3F` 时误截断路径的问题，并在 `upstream` 重试层预检非法/畸形 IDNA `Host` 防止单次异常请求导致连接池节点误熔断；动态代理缓存键按规范化目标隔离且非法目标不命中预热缓存。
+- 新增响应体固定子串与正则表达式替换功能（`sub_filter` / `subs_filter`，`http` / `server` / `location` 三层就近继承，`nginx.conf` 与 YAML 均支持）：
+  - 支持固定子串（默认忽略 ASCII 大小写，可选 `exact` 精确大小写）与正则表达式（`regex` / `regex_i` 或 `subs_filter` 的 `r`/`i`/`o`/`g` 标志，YAML `sub_filters`）多规则顺序替换，配合 `sub_filter_once`、`sub_filter_types`、`sub_filter_last_modified`。替换内容支持展开请求变量，正则替换同时支持引用响应体自身捕获组 `$1`～`$9` 及命名捕获组。
+  - 纯固定子串规则采用流式重叠滑窗替换（跨分块不断词、常数内存开销）；含正则表达式规则采用 Go RE2 线性引擎与 `10 MiB` 有界缓冲（超限响应或 `text/event-stream` SSE 自动记录告警并原样流式透传，防止大响应占满内存）。
+  - 自动处理压缩、缓存与 `Range` 协同：配置替换规则的路由自动抑制发往 HTTP 上游的隐式 `Accept-Encoding`（及 FastCGI 的 `HTTP_ACCEPT_ENCODING`），替换明文后可由外层 `gzip` 重新压缩输出；替换位于缓存层外侧，每次缓存 `HIT` 均按当次请求变量动态替换；替换路由自动忽略客户端 `Range` / `If-Range` 以返回完整替换响应，同时禁止共享缓存存储 `206 Partial Content` 分片响应污染后续完整 `GET`。
+
 ## v1.7.0 — 2026-12-29
 
 - 新增原生 FastCGI v1 客户端支持，可直接承载 `php-fpm` / `php-cgi` 等 PHP 站点（纯 Go 实现，零新增外部依赖，兼容 Windows 7 32/64 位与 Linux）：

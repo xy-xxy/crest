@@ -29,21 +29,50 @@ var cacheRecordSlots = make(chan struct{}, 4)
 
 // WrapCache serves GET/HEAD hits; only GET can populate the shared entry.
 func WrapCache(h http.Handler, c *cache.Cache, valids []CacheValid) http.Handler {
-	return wrapCache(h, c, valids, func(r *http.Request) string { return r.URL.RequestURI() })
+	return wrapCache(h, c, valids, func(r *http.Request) (string, bool) { return r.URL.RequestURI(), true })
+}
+
+// WrapProxyCache is WrapCache for proxy_cache; proxy is the handler from NewProxy that
+// h leads to. If its URL has variables, requests for the same URI can go to different
+// backends, so the target is part of the key, like $proxy_host in nginx's default
+// proxy_cache_key. It is the URL proxy really requests: other values of the variables
+// may expand to the same text, but to another path or an invalid host. A request that
+// proxy refuses must not be answered from the cache either.
+func WrapProxyCache(h http.Handler, c *cache.Cache, valids []CacheValid, proxy http.Handler) http.Handler {
+	p, ok := proxy.(*dynamicProxy)
+	if !ok {
+		return WrapCache(h, c, valids)
+	}
+	return wrapCache(h, c, valids, func(r *http.Request) (string, bool) {
+		t, err := p.url.resolve(r)
+		if err != nil {
+			return "", false
+		}
+		return r.URL.RequestURI() + "\x00proxy " + t.String(), true
+	})
 }
 
 // WrapFastCGICache is WrapCache for fastcgi_cache. A front controller serves
 // every page as /index.php and tells them apart by REQUEST_URI, so the original
 // URI is part of the key, not only the one the request was redirected to.
 func WrapFastCGICache(h http.Handler, c *cache.Cache, valids []CacheValid) http.Handler {
-	return wrapCache(h, c, valids, func(r *http.Request) string {
-		return r.URL.RequestURI() + "\x00fastcgi " + r.RequestURI
+	return wrapCache(h, c, valids, func(r *http.Request) (string, bool) {
+		return r.URL.RequestURI() + "\x00fastcgi " + r.RequestURI, true
 	})
 }
 
-func wrapCache(h http.Handler, c *cache.Cache, valids []CacheValid, uri func(*http.Request) string) http.Handler {
+// wrapCache builds the key from the scheme, the client's Host and uri. Host keeps the
+// sites of one server apart, whose backend may tell them by it. Without a uri (ok is
+// false) the cache is left out, and so it is for a Range: the entry must be, and
+// stay, the whole response.
+func wrapCache(h http.Handler, c *cache.Cache, valids []CacheValid, uri func(*http.Request) (key string, ok bool)) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if (r.Method != http.MethodGet && r.Method != http.MethodHead) || r.Header.Get("Authorization") != "" {
+		if (r.Method != http.MethodGet && r.Method != http.MethodHead) || r.Header.Get("Authorization") != "" || r.Header.Get("Range") != "" {
+			h.ServeHTTP(w, r)
+			return
+		}
+		target, ok := uri(r)
+		if !ok {
 			h.ServeHTTP(w, r)
 			return
 		}
@@ -51,7 +80,7 @@ func wrapCache(h http.Handler, c *cache.Cache, valids []CacheValid, uri func(*ht
 		if r.TLS != nil {
 			scheme = "https"
 		}
-		key := scheme + "://" + r.Host + uri(r)
+		key := scheme + "://" + r.Host + target
 		if c.ServeVary(w, r, key) {
 			return
 		}
@@ -225,13 +254,13 @@ func (rec *cacheRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 }
 
 // cacheTTL follows nginx precedence: upstream Cache-Control, then Expires,
-// then proxy_cache_valid. Set-Cookie responses and crest's own errors are never
-// cached. Several Cache-Control lines count as one list (RFC 9110, 5.3), of which
+// then proxy_cache_valid. Set-Cookie responses, crest's own errors and parts of a
+// response (206, even if nobody has asked for one) are never cached. Several Cache-Control lines count as one list (RFC 9110, 5.3), of which
 // the most restrictive directive applies: an application often adds its own to one
 // set by a framework or by session_start().
 func cacheTTL(status int, h http.Header, valids []CacheValid) time.Duration {
 	// Get would only see the first Set-Cookie line, which may be empty
-	if h == nil || len(h.Values("Set-Cookie")) > 0 || h.Get(InternalErrorHeader) != "" {
+	if status == http.StatusPartialContent || h == nil || len(h.Values("Set-Cookie")) > 0 || h.Get(InternalErrorHeader) != "" {
 		return 0
 	}
 	cc := strings.ToLower(strings.Join(h.Values("Cache-Control"), ","))

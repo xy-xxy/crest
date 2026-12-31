@@ -9,6 +9,7 @@ import (
 
 	"crest/internal/config"
 	"crest/internal/logging"
+	"crest/internal/vars"
 )
 
 type vhost struct {
@@ -45,14 +46,17 @@ type nameMatcher struct {
 func buildNameMatchers(names []string) ([]nameMatcher, error) {
 	var ms []nameMatcher
 	for _, n := range names {
-		n = strings.ToLower(n)
-		switch {
-		case strings.HasPrefix(n, "~"):
-			re, err := regexp.Compile(n[1:])
+		if strings.HasPrefix(n, "~") {
+			// not lowercased: that would turn \S into \s and rename its groups
+			re, err := vars.CompileRegexp(n[1:], true)
 			if err != nil {
 				return nil, fmt.Errorf("invalid server_name regex %q: %v", n, err)
 			}
 			ms = append(ms, nameMatcher{kind: nameRegex, re: re})
+			continue
+		}
+		n = strings.ToLower(n)
+		switch {
 		case strings.HasPrefix(n, "*."):
 			ms = append(ms, nameMatcher{kind: nameWildPrefix, value: n[1:]})
 		case strings.HasPrefix(n, "."):
@@ -74,15 +78,22 @@ type hostGroup struct {
 // match follows nginx server selection: exact name, longest leading-wildcard,
 // longest trailing-wildcard, first matching regex, then the default server.
 func (g *hostGroup) match(host string) *vhost {
+	v, _, _ := g.find(host)
+	return v
+}
+
+// find is match, also returning the regex that selected the server, if one did,
+// and its groups.
+func (g *hostGroup) find(host string) (v *vhost, re *regexp.Regexp, groups []string) {
 	host = strings.ToLower(hostOnly(host))
 
 	for _, v := range g.vhosts {
 		for _, m := range v.names {
 			if m.kind == nameExact && m.value == host {
-				return v
+				return v, nil, nil
 			}
 			if m.kind == nameWildPrefix && m.exact != "" && m.exact == host {
-				return v
+				return v, nil, nil
 			}
 		}
 	}
@@ -96,7 +107,7 @@ func (g *hostGroup) match(host string) *vhost {
 		}
 	}
 	if best != nil {
-		return best
+		return best, nil, nil
 	}
 	best, bestLen = nil, 0
 	for _, v := range g.vhosts {
@@ -107,16 +118,19 @@ func (g *hostGroup) match(host string) *vhost {
 		}
 	}
 	if best != nil {
-		return best
+		return best, nil, nil
 	}
 	for _, v := range g.vhosts {
 		for _, m := range v.names {
-			if m.kind == nameRegex && m.re.MatchString(host) {
-				return v
+			if m.kind != nameRegex {
+				continue
+			}
+			if groups := vars.FindGroups(m.re, host); groups != nil {
+				return v, m.re, groups
 			}
 		}
 	}
-	return g.def
+	return g.def, nil, nil
 }
 
 func hostOnly(hostport string) string {

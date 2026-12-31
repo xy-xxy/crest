@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"net/http"
 	"path/filepath"
-	"regexp"
 	"strings"
 
 	"crest/internal/config"
@@ -25,7 +24,7 @@ func newLocationVars(loc *config.Location, files *handler.Static, index string) 
 		lv.FilePath = files.FilePath
 	}
 	if loc != nil && loc.FastCGISplitPath != "" {
-		re, err := regexp.Compile(loc.FastCGISplitPath)
+		re, err := vars.CompileRegexp(loc.FastCGISplitPath, false)
 		if err != nil {
 			return nil, fmt.Errorf("fastcgi_split_path_info: invalid regex: %v", err)
 		}
@@ -38,8 +37,8 @@ func newLocationVars(loc *config.Location, files *handler.Static, index string) 
 }
 
 // newFastCGI builds the handler behind fastcgi_pass. fc is resolved over all
-// scopes.
-func (i *Instance) newFastCGI(loc *config.Location, sv *config.Server, fc config.FastCGI, pools map[string]upstream.Pool, files *handler.Static, lv *vars.Location) (http.Handler, error) {
+// scopes; plainBody is as in buildHandler.
+func (i *Instance) newFastCGI(loc *config.Location, sv *config.Server, fc config.FastCGI, pools map[string]upstream.Pool, files *handler.Static, lv *vars.Location, plainBody bool) (http.Handler, error) {
 	addr, isName, err := config.ParseFastCGIPass(loc.FastCGIPass)
 	if err != nil {
 		return nil, err
@@ -52,7 +51,7 @@ func (i *Instance) newFastCGI(loc *config.Location, sv *config.Server, fc config
 		Params: i.fastCGIParams(sv, fc.Params, files), Location: lv,
 		HideHeaders: fc.HideHeaders, PassHeaders: fc.PassHeaders,
 		ConnectTimeout: durOr(fc.ConnectTimeout), SendTimeout: durOr(fc.SendTimeout), ReadTimeout: durOr(fc.ReadTimeout),
-		KeepConn: boolOr(fc.KeepConn),
+		KeepConn: boolOr(fc.KeepConn), PlainBody: plainBody,
 	}
 	if up := i.cfg.HTTP.Upstreams[addr]; up != nil {
 		opts.Keepalive = up.Keepalive

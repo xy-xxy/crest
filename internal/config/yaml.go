@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -53,6 +54,7 @@ type yamlErrorLog struct {
 // yamlCommon holds directives valid at http, server and location scope.
 type yamlCommon struct {
 	yamlFastCGI          `yaml:",inline"`
+	yamlSubFilter        `yaml:",inline"`
 	Root                 string        `yaml:"root"`
 	Index                []string      `yaml:"index"`
 	Gzip                 *yamlGzip     `yaml:"gzip"`
@@ -167,9 +169,38 @@ type yamlLimitReqZone struct {
 }
 
 type yamlMap struct {
-	Source string            `yaml:"source"`
-	Target string            `yaml:"target"`
-	Cases  map[string]string `yaml:"cases"`
+	Source string       `yaml:"source"`
+	Target string       `yaml:"target"`
+	Cases  yamlMapCases `yaml:"cases"`
+}
+
+// yamlMapCases is a mapping whose order counts: the first matching regex wins.
+type yamlMapCases []MapCase // Key and Value only
+
+func (c *yamlMapCases) UnmarshalYAML(node *yaml.Node) error {
+	var values map[string]string
+	if err := node.Decode(&values); err != nil {
+		return err
+	}
+	add := func(key string) {
+		if v, ok := values[key]; ok {
+			*c = append(*c, MapCase{Key: key, Value: v})
+			delete(values, key)
+		}
+	}
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		add(node.Content[i].Value)
+	}
+	// what a merge key ("<<") or an alias has brought in
+	rest := make([]string, 0, len(values))
+	for key := range values {
+		rest = append(rest, key)
+	}
+	sort.Strings(rest)
+	for _, key := range rest {
+		add(key)
+	}
+	return nil
 }
 
 type yamlServer struct {
@@ -589,6 +620,11 @@ func (yl *yamlLocation) convert() (*Location, error) {
 	if yl.Path == "" {
 		return nil, fmt.Errorf("location needs a path")
 	}
+	if yl.ProxyPass != "" {
+		if err := checkProxyPass(yl.ProxyPass); err != nil {
+			return nil, fmt.Errorf("location %q: %w", yl.Path, err)
+		}
+	}
 	if yl.FastCGIPass != "" {
 		if _, _, err := ParseFastCGIPass(yl.FastCGIPass); err != nil {
 			return nil, fmt.Errorf("location %q: %w", yl.Path, err)
@@ -688,8 +724,8 @@ func (ym *yamlMap) convert() (MapVar, error) {
 		return MapVar{}, fmt.Errorf("map source and target must be $variables")
 	}
 	m := MapVar{Source: ym.Source[1:], Target: ym.Target[1:]}
-	for key, val := range ym.Cases {
-		c := MapCase{Key: key, Value: val}
+	for _, c := range ym.Cases {
+		key := c.Key
 		switch {
 		case key == "default":
 			c.IsDefault = true
@@ -767,6 +803,7 @@ func applyCommonToHTTP(h *HTTP, c *yamlCommon) error {
 	if h.FastCGI, err = c.yamlFastCGI.convert(); err != nil {
 		return err
 	}
+	h.SubFilter = c.yamlSubFilter.convert()
 	if err = c.rateAndStatic(&h.LimitRate, &h.LimitRateAfter, &h.GzipStatic, &h.ProxySSLVerify, &h.ProxyBuffering, &h.ProxyBufferMem, &h.ProxyMaxTempFile); err != nil {
 		return err
 	}
@@ -798,6 +835,7 @@ func applyCommonToServer(s *Server, c *yamlCommon) error {
 	if s.FastCGI, err = c.yamlFastCGI.convert(); err != nil {
 		return err
 	}
+	s.SubFilter = c.yamlSubFilter.convert()
 	if err = c.rateAndStatic(&s.LimitRate, &s.LimitRateAfter, &s.GzipStatic, &s.ProxySSLVerify, &s.ProxyBuffering, &s.ProxyBufferMem, &s.ProxyMaxTempFile); err != nil {
 		return err
 	}
@@ -834,6 +872,7 @@ func applyCommonToLocation(loc *Location, c *yamlCommon) error {
 	if loc.FastCGI, err = c.yamlFastCGI.convert(); err != nil {
 		return err
 	}
+	loc.SubFilter = c.yamlSubFilter.convert()
 	if err = c.rateAndStatic(&loc.LimitRate, &loc.LimitRateAfter, &loc.GzipStatic, &loc.ProxySSLVerify, &loc.ProxyBuffering, &loc.ProxyBufferMem, &loc.ProxyMaxTempFile); err != nil {
 		return err
 	}

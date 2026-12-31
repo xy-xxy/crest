@@ -42,6 +42,9 @@ type FastCGIOptions struct {
 	KeepConn       bool           // fastcgi_keep_conn: reuse connections
 	Keepalive      int            // idle connections kept per backend; 0 → default
 	Idle           *FastCGIPool   // where KeepConn keeps them; nil → a pool of its own
+	// PlainBody withholds the client's Accept-Encoding, so that the application
+	// does not compress what sub_filter is to search.
+	PlainBody bool
 }
 
 const (
@@ -465,7 +468,7 @@ func (f *FastCGI) encodeParams(r *http.Request) []byte {
 	}
 	for k, vv := range r.Header {
 		name := cgiHeaderName(k)
-		if name == "" || f.explicit[name] {
+		if name == "" || f.explicit[name] || f.opts.PlainBody && name == "HTTP_ACCEPT_ENCODING" {
 			continue
 		}
 		sep := ", "

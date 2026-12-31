@@ -467,6 +467,13 @@ http:
     types: [text/css, application/javascript, application/json]
   gzip_static: true             # 存在 &lt;文件&gt;.gz 时直接发预压缩文件
 
+  sub_filters:                  # 替换响应正文，按顺序执行；本层写了规则就不再继承外层规则
+    - {from: "http://internal.local", to: "https://$host"}      # 固定文本，默认不区分大小写
+    - {from: 'https?://([a-z0-9-]+)\.inner\.local', to: "https://$1.$host", regex: true}   # 正则
+  sub_filter_once: false        # 替换全部匹配；默认 true，每条规则只替换第一处
+  sub_filter_types: [text/css, application/javascript, application/json]   # text/html 始终包含；["*"] 为全部类型
+  sub_filter_last_modified: false   # 替换后是否保留 Last-Modified
+
   limit_req_zones:              # 限速区（漏桶）
     perip: {key: $binary_remote_addr, rate: 10r/s}
   limit_conn_zones:             # 并发连接数区
@@ -622,13 +629,13 @@ stream:
       <tr><td>limit_req_zones</td><td>限速区：key + 速率</td><td>perip: {key: $binary_remote_addr, rate: 5r/s}</td></tr>
       <tr><td>limit_conn_zones</td><td>并发区：名称 → key 变量</td><td>addr: $binary_remote_addr</td></tr>
       <tr><td>cache_paths</td><td>代理缓存区：名称 → 磁盘目录</td><td>zone1: cache_dir</td></tr>
-      <tr><td>maps</td><td>变量映射（支持 ~正则 / ~*忽略大小写 / default）</td><td>{source: $host, target: $pool, cases: {...}}</td></tr>
+      <tr><td>maps</td><td>变量映射（支持 ~正则 / ~*忽略大小写 / default，正则按书写顺序匹配）；映射值可含变量，正则项可用自己的 $1-$9 和命名捕获组</td><td>{source: $host, target: $pool, cases: {'~^api-(\d+)\.': '10.0.0.$1:8080'}}</td></tr>
       <tr><td>root / index / autoindex …</td><td>可在 http 层给出默认值，server/location 就近覆盖</td><td></td></tr></table></details>
 
       <details><summary>servers（虚拟主机列表）</summary>
       <table><tr><th>字段</th><th>说明</th><th>示例</th></tr>
       <tr><td>listen</td><td>监听端口列表；每项可为端口、"端口 ssl default" 简写，或 {port, ssl, default} 映射。ssl 是每项独立属性，同一端口可同时配置明文与 ssl（自动识别 HTTP/HTTPS）</td><td>[80, {port: 443, ssl: true}] 或 [8080, "8080 ssl"]</td></tr>
-      <tr><td>server_name</td><td>按 Host 匹配：精确 / *.foo / foo.* / ~正则</td><td>[example.com, "*.example.org"]</td></tr>
+      <tr><td>server_name</td><td>按 Host 匹配：精确 / *.foo / foo.* / ~正则（不区分大小写）。正则的捕获组可在本站点使用：$1-$9，或 (?&lt;name&gt;...) 对应 $name</td><td>[example.com, "*.example.org"] 或 ['~^(?&lt;tenant&gt;[^.]+)\.gw\.example\.com$']</td></tr>
       <tr><td>root / index</td><td>静态根目录与默认页</td><td>root: dist</td></tr>
       <tr><td>ssl_certificate(_key)</td><td>PEM 证书 + 私钥；多 server 自动按 SNI 选择；TLS 下自动启用 HTTP/2</td><td>ssl_certificate: cert.pem</td></tr>
       <tr><td>ssl_protocols</td><td>允许的 TLS 版本（缺省最低 TLSv1.2）</td><td>[TLSv1.2, TLSv1.3]</td></tr>
@@ -641,9 +648,10 @@ stream:
       <details><summary>locations（路由列表）</summary>
       <p>HTTP 默认拦截路径中的 actuator 段（不区分大小写，后接 /、; 或路径结尾），返回 403 Forbidden，无需重复配置。可在 http 或 server 设置 block_actuator: false 关闭；手写的 403 规则仍生效。内部重写后仍检查；不适用于 stream HTTPS 直通。</p>
       <table><tr><th>字段</th><th>说明</th><th>示例</th></tr>
-      <tr><td>path + match</td><td>匹配方式：prefix(默认) / exact / regex / regex_i / prefix_priority（对应 nginx 空 / = / ~ / ~* / ^~）</td><td>{path: /ping, match: exact}</td></tr>
+      <tr><td>path + match</td><td>匹配方式：prefix(默认) / exact / regex / regex_i / prefix_priority（对应 nginx 空 / = / ~ / ~* / ^~）。正则的捕获组可用于 proxy_pass、proxy_set_header、return 等：$1-$9 或 (?&lt;name&gt;...) 对应的 $name</td><td>{path: /ping, match: exact} 或 {path: '^/svc([1-8])(/.*)?$', match: regex}</td></tr>
       <tr><td>path: "@名字"</td><td>命名 location，仅由 try_files 跳转进入</td><td>try_files: [$uri, "@backend"]</td></tr>
       <tr><td>proxy_pass</td><td>反向代理；host 为 upstream 名或地址；带尾部 / 时替换匹配前缀；WebSocket 自动升级</td><td>http://pool/</td></tr>
+      <tr><td>proxy_pass（含变量）</td><td>按请求决定后端，无需配置 resolver：可用 $1-$9、命名捕获组、map 变量等；展开后的主机名若是 upstream 名则走负载均衡。未写 ? 时保留原查询参数，/$2? 表示清空。变量无法改变写死的域名部分，非法主机或协议返回 502</td><td>https://node$1.example.com$2、https://$tenant.internal.example.com、http://$backend</td></tr>
       <tr><td>fastcgi_pass</td><td>交给 PHP（php-fpm / php-cgi）执行；host:port、unix:/路径 或 upstream 名。配好 root 即可运行，SCRIPT_FILENAME 等参数自动发送；不能与 proxy_pass 同时使用</td><td>unix:/run/php/php-fpm.sock</td></tr>
       <tr><td>fastcgi_split_path_info</td><td>从路径拆出脚本与 PATH_INFO 的正则，必须有两个捕获组</td><td>^(.+?\.php)(/.*)$</td></tr>
       <tr><td>proxy_set_header</td><td>传给后端的请求头（支持变量）</td><td>{Host: $host, X-Real-IP: $remote_addr}</td></tr>
@@ -676,7 +684,12 @@ stream:
       <tr><td>proxy_buffers</td><td>单个响应的内存预算 = count × size，超出部分异步转存临时文件</td><td>{count: 4, size: 256k}</td></tr>
       <tr><td>proxy_max_temp_file_size</td><td>临时文件上限；0 = 不落盘（超出内存即退化为直通背压）</td><td>1g</td></tr>
       <tr><td>proxy_intercept_errors</td><td>后端返回 4xx/5xx 时，是否丢弃其响应，改用 error_pages 或内置错误页。默认 false，原样透传后端的状态码、响应头和正文；JSON 接口请保持关闭</td><td>proxy_intercept_errors: true</td></tr>
-      <tr><td>gzip</td><td>同 http 层，可局部覆盖</td><td>{enabled: false}</td></tr></table></details>
+      <tr><td>gzip</td><td>同 http 层，可局部覆盖</td><td>{enabled: false}</td></tr>
+      <tr><td>sub_filters</td><td>替换响应正文（代理、PHP、静态文件），规则依次作用于上一条的结果；本层有规则时整体覆盖外层。from 默认为固定文本，不区分大小写；to 支持变量，必须写出，"" 表示删除。启用后不再向后端转发 Accept-Encoding，避免拿到压缩内容，并忽略 Range 请求头、始终返回完整响应；已压缩的响应和内置错误页不处理</td><td>[{from: "http://internal.local", to: "https://$host"}]</td></tr>
+      <tr><td>sub_filters 的正则</td><td>regex: true 为正则，加 case_insensitive: true 不区分大小写；也可写 match: sub_i / exact / regex / regex_i。to 中的 $1-$9 和命名捕获组取自正则自身的匹配，其余为请求变量。once 可单独设定只替换一次。含正则时响应需完整缓存，超过 10 MiB 或为 SSE 时原样发送并记 warn 日志</td><td>{from: 'https?://(?&lt;sub&gt;[a-z0-9-]+)\.inner\.local', to: "https://$sub.$host", regex: true, once: false}</td></tr>
+      <tr><td>sub_filter_once</td><td>true（默认）每条规则只替换第一处；false 替换全部</td><td>sub_filter_once: false</td></tr>
+      <tr><td>sub_filter_types</td><td>除 text/html 外还要处理的 MIME 类型；"*" 为全部</td><td>[text/css, application/json]</td></tr>
+      <tr><td>sub_filter_last_modified</td><td>替换后是否保留 Last-Modified，默认 false</td><td>sub_filter_last_modified: true</td></tr></table></details>
 
       <details><summary>FastCGI / PHP（http / server / location 就近覆盖）</summary>
       <table><tr><th>字段</th><th>说明</th><th>示例</th></tr>
@@ -708,6 +721,7 @@ stream:
       <details><summary>常用变量</summary>
       <table><tr><th>变量</th><th>含义</th><th></th></tr>
       <tr><td>$uri / $request_uri</td><td>当前路径（可被 rewrite 改）/ 原始完整 URI</td><td></td></tr>
+      <tr><td>$1-$9 / $name</td><td>最近一次正则匹配的捕获组 / 命名捕获组 (?&lt;name&gt;...)；来自 server_name、location、rewrites 的正则。前缀 location 不会清掉 server_name 的 $1；$1 只取一位数字，$1_api 即 $1 加 _api</td><td>$1、${1}、$tenant</td></tr>
       <tr><td>$args / $is_args</td><td>查询串 / 有查询串时为 "?"</td><td></td></tr>
       <tr><td>$host / $scheme</td><td>请求 Host（去端口）/ http 或 https</td><td></td></tr>
       <tr><td>$remote_addr</td><td>客户端 IP（$binary_remote_addr 同义）；受 set_real_ip_from 影响</td><td></td></tr>

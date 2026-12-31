@@ -265,7 +265,7 @@ func compileReferers(rules, serverNames []string) (*refererCheck, error) {
 		case r == "server_names":
 			rc.serverNames = true
 		case strings.HasPrefix(r, "~"):
-			re, err := regexp.Compile(r[1:])
+			re, err := vars.CompileRegexp(r[1:], false)
 			if err != nil {
 				return nil, fmt.Errorf("valid_referers: invalid regex %q: %v", r, err)
 			}
@@ -350,36 +350,32 @@ func (i *Instance) wrapValidReferers(h http.Handler, rules, serverNames []string
 // compiledMap resolves one http-level map block per request.
 type compiledMap struct {
 	src, dst string
-	def      string
-	exact    map[string]string
+	def      *vars.Template
+	exact    map[string]*vars.Template
 	regexes  []mapRegex
 }
 
 type mapRegex struct {
 	re    *regexp.Regexp
-	value string
+	value *vars.Template
 }
 
 func compileMaps(ms []config.MapVar) ([]compiledMap, error) {
 	out := make([]compiledMap, 0, len(ms))
 	for _, m := range ms {
-		cm := compiledMap{src: m.Source, dst: m.Target, exact: map[string]string{}}
+		cm := compiledMap{src: m.Source, dst: m.Target, def: vars.Parse(""), exact: map[string]*vars.Template{}}
 		for _, c := range m.Cases {
 			switch {
 			case c.IsDefault:
-				cm.def = c.Value
+				cm.def = vars.Parse(c.Value)
 			case c.IsRegex:
-				pat := c.Key
-				if c.CaseIns {
-					pat = "(?i)" + pat
-				}
-				re, err := regexp.Compile(pat)
+				re, err := vars.CompileRegexp(c.Key, c.CaseIns)
 				if err != nil {
 					return nil, fmt.Errorf("map (line %d): invalid regex %q: %v", m.Line, c.Key, err)
 				}
-				cm.regexes = append(cm.regexes, mapRegex{re, c.Value})
+				cm.regexes = append(cm.regexes, mapRegex{re, vars.Parse(c.Value)})
 			default:
-				cm.exact[c.Key] = c.Value
+				cm.exact[c.Key] = vars.Parse(c.Value)
 			}
 		}
 		out = append(out, cm)
@@ -387,22 +383,31 @@ func compileMaps(ms []config.MapVar) ([]compiledMap, error) {
 	return out, nil
 }
 
-// lookupMap resolves map target variables; ok=false means "not a map var".
-func (i *Instance) lookupMap(name string, r *http.Request) (string, bool) {
+// lookupMap resolves map target variables; ok=false means "not a map var". The
+// captures of a matching regex are only visible in the value of its own entry: they
+// do not replace the request's, which the directive using the map may need too. They
+// are decoded text if the source is.
+func (i *Instance) lookupMap(name string, r *http.Request) ([]vars.Piece, bool) {
 	for _, m := range i.maps {
 		if m.dst != name {
 			continue
 		}
-		v := vars.Value(r, m.src)
+		if !vars.EnterMap(r, name) {
+			i.errLog.Logf(logging.LevelError, "map: cycle while evaluating $%s", name)
+			return nil, true
+		}
+		defer vars.LeaveMap(r, name)
+		v, decoded := vars.Join(vars.Pieces(r, m.src))
+		request := func(name string) []vars.Piece { return vars.Pieces(r, name) }
 		if val, ok := m.exact[v]; ok {
-			return val, true
+			return val.Pieces(request), true
 		}
 		for _, mr := range m.regexes {
-			if mr.re.MatchString(v) {
-				return mr.value, true
+			if groups := vars.FindGroups(mr.re, v); groups != nil {
+				return mr.value.Pieces(vars.MatchPieces(mr.re, groups, decoded, r)), true
 			}
 		}
-		return m.def, true
+		return m.def.Pieces(request), true
 	}
-	return "", false
+	return nil, false
 }

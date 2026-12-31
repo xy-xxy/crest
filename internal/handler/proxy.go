@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"crest/internal/logging"
 	"crest/internal/upstream"
@@ -78,6 +80,39 @@ type ProxyOptions struct {
 	// NormalizePath is the normalization Prefix was matched under; nil means
 	// the path was matched as is.
 	NormalizePath func(string) string
+	// PoolKeepalive is Keepalive by upstream, for a URL whose variables may name
+	// any of them.
+	PoolKeepalive map[string]int
+	Dial          dialFunc // nil = a net.Dialer
+	// PlainBody asks the backend for an uncompressed response, for sub_filter to
+	// search: it gets no Accept-Encoding unless Headers has one.
+	PlainBody bool
+}
+
+type dialFunc = func(ctx context.Context, network, addr string) (net.Conn, error)
+
+// upstreamPath returns the path to request for a client's path p. uri is the path
+// in proxy_pass, which replaces the location prefix; "" if it has none.
+func (o *ProxyOptions) upstreamPath(p, uri string) string {
+	// The upstream gets the path as the client sent it, slashes and encoding
+	// included, except where that would undo the location match.
+	clean := p
+	if o.NormalizePath != nil {
+		clean = o.NormalizePath(p)
+	}
+	if hasParentSegment(p) {
+		// "/admin/../x" was matched as "/x"; sent as is, the upstream could
+		// still serve it as something under /admin/
+		p = clean
+	}
+	// nginx: proxy_pass with a URI replaces the matched location prefix
+	if uri != "" && o.Prefix != "" {
+		if !strings.HasPrefix(p, o.Prefix) && strings.HasPrefix(clean, o.Prefix) {
+			p = clean // "//api/x" matched location /api/
+		}
+		p = joinPath(uri, strings.TrimPrefix(p, strings.TrimSuffix(o.Prefix, "/")))
+	}
+	return p
 }
 
 // writeDeadlineConn refreshes the write deadline before each Write, giving
@@ -102,7 +137,8 @@ var defaultHiddenHeaders = []string{
 
 // NewProxy builds the handler behind proxy_pass. If the target host names a
 // configured upstream, requests are balanced across its backends with retry
-// on connection failure.
+// on connection failure. A URL with variables is resolved for each request, see
+// dynamicURL.
 func NewProxy(rawURL string, opts ProxyOptions, pools map[string]upstream.Pool, errlog *logging.ErrorLog) (http.Handler, error) {
 	prefix, headers, cookies := opts.Prefix, opts.Headers, opts.Cookies
 	connectTimeout := opts.ConnectTimeout
@@ -113,18 +149,28 @@ func NewProxy(rawURL string, opts ProxyOptions, pools map[string]upstream.Pool, 
 	if readTimeout <= 0 {
 		readTimeout = 60 * time.Second
 	}
-	target, err := url.Parse(rawURL)
-	if err != nil {
-		return nil, err
-	}
-	// an upstream reference is a bare name without port, e.g. http://backend
+	var target *url.URL     // without variables
+	var dynamic *dynamicURL // with variables
 	var pool upstream.Pool
-	if target.Port() == "" {
-		pool = pools[target.Hostname()]
+	var err error
+	if strings.Contains(rawURL, "$") {
+		names := make(map[string]bool, len(pools))
+		for name := range pools {
+			names[name] = true
+		}
+		if dynamic, err = newDynamicURL(rawURL, &opts, names); err != nil {
+			return nil, err
+		}
+	} else {
+		if target, err = url.Parse(rawURL); err != nil {
+			return nil, err
+		}
+		// an upstream reference is a bare name without port, e.g. http://backend
+		if target.Port() == "" {
+			pool = pools[target.Hostname()]
+		}
 	}
 
-	// nginx: proxy_pass with a URI replaces the matched location prefix
-	replaceURI := target.Path != "" && prefix != ""
 	director := func(req *http.Request) {
 		// resolve proxy_set_header values against the request before any
 		// defaults ($host must see the original client Host, not the target)
@@ -132,29 +178,20 @@ func NewProxy(rawURL string, opts ProxyOptions, pools map[string]upstream.Pool, 
 		for i, hp := range headers {
 			headerVals[i] = hp.Value.Expand(vars.Request(req))
 		}
-		req.URL.Scheme = target.Scheme
-		req.URL.Host = target.Host
-		// The upstream gets the path as the client sent it, slashes and encoding
-		// included, except where that would undo the location match.
-		p, clean := req.URL.Path, req.URL.Path
-		if opts.NormalizePath != nil {
-			clean = opts.NormalizePath(p)
-		}
-		if hasParentSegment(p) {
-			// "/admin/../x" was matched as "/x"; sent as is, the upstream could
-			// still serve it as something under /admin/
-			p = clean
-		}
-		if replaceURI {
-			if !strings.HasPrefix(p, prefix) && strings.HasPrefix(clean, prefix) {
-				p = clean // "//api/x" matched location /api/
+		to := targetOf(req)
+		if to == nil {
+			to = &proxyTarget{
+				scheme: target.Scheme, host: target.Host,
+				// a RawPath that no longer encodes Path is ignored by net/url
+				path: opts.upstreamPath(req.URL.Path, target.Path), rawPath: req.URL.RawPath,
+				query: req.URL.RawQuery, forceQuery: req.URL.ForceQuery,
 			}
-			p = joinPath(target.Path, strings.TrimPrefix(p, strings.TrimSuffix(prefix, "/")))
 		}
-		// a RawPath that no longer encodes Path is ignored by net/url
-		req.URL.Path = p
+		req.URL.Scheme, req.URL.Host = to.scheme, to.host
+		req.URL.Path, req.URL.RawPath = to.path, to.rawPath
+		req.URL.RawQuery, req.URL.ForceQuery = to.query, to.forceQuery
 		// nginx default: proxy_set_header Host $proxy_host
-		req.Host = target.Host
+		req.Host = to.host
 		if ip := clientIP(req.RemoteAddr); ip != "" {
 			req.Header.Set("X-Real-IP", ip)
 		}
@@ -163,6 +200,11 @@ func NewProxy(rawURL string, opts ProxyOptions, pools map[string]upstream.Pool, 
 			proto = "https"
 		}
 		req.Header.Set("X-Forwarded-Proto", proto)
+		if opts.PlainBody {
+			// Headers may set it again. req is a copy, so gzip still sees the
+			// client's own.
+			req.Header.Del("Accept-Encoding")
+		}
 		for i, hp := range headers {
 			v := headerVals[i]
 			switch strings.ToLower(hp.Name) {
@@ -186,8 +228,8 @@ func NewProxy(rawURL string, opts ProxyOptions, pools map[string]upstream.Pool, 
 			// keep the stdlib from injecting its default User-Agent
 			req.Header.Set("User-Agent", "")
 		}
-		if pool == nil {
-			vars.RecordUpstream(req, target.Host)
+		if pool == nil && to.pool == "" {
+			vars.RecordUpstream(req, to.host)
 		}
 	}
 
@@ -215,7 +257,10 @@ func NewProxy(rawURL string, opts ProxyOptions, pools map[string]upstream.Pool, 
 		case "off":
 			redirectOff = true
 		case "default":
-			if prefix != "" {
+			switch {
+			case dynamic != nil:
+				redirects = append(redirects, rr) // depends on the request
+			case prefix != "":
 				redirects = append(redirects, RedirectRewrite{From: rawURL, To: prefix})
 			}
 		default:
@@ -244,6 +289,11 @@ func NewProxy(rawURL string, opts ProxyOptions, pools map[string]upstream.Pool, 
 		}
 		if loc := resp.Header.Get("Location"); loc != "" {
 			for _, rr := range redirects {
+				if rr.From == "default" {
+					if rr = targetOf(resp.Request).redirect; rr.From == "" {
+						continue
+					}
+				}
 				if strings.HasPrefix(loc, rr.From) {
 					resp.Header.Set("Location", rr.To+loc[len(rr.From):])
 					break
@@ -256,16 +306,16 @@ func NewProxy(rawURL string, opts ProxyOptions, pools map[string]upstream.Pool, 
 	// A too-small idle pool forces a new backend TCP connection per request
 	// under load (connect/close syscall storm, huge tail latency). Default to
 	// enough to reuse a 512-request wave; keepalive explicitly overrides this.
-	idlePerHost := 512
-	if opts.Keepalive > 0 {
-		idlePerHost = opts.Keepalive
+	const defaultIdlePerHost = 512
+	dial := opts.Dial
+	if dial == nil {
+		dial = (&net.Dialer{Timeout: connectTimeout, KeepAlive: 30 * time.Second}).DialContext
 	}
-	dialer := &net.Dialer{Timeout: connectTimeout, KeepAlive: 30 * time.Second}
-	dialContext := dialer.DialContext
+	dialContext := dial
 	if opts.SendTimeout > 0 {
 		st := opts.SendTimeout
 		dialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-			c, err := dialer.DialContext(ctx, network, addr)
+			c, err := dial(ctx, network, addr)
 			if err != nil {
 				return nil, err
 			}
@@ -275,26 +325,50 @@ func NewProxy(rawURL string, opts ProxyOptions, pools map[string]upstream.Pool, 
 	// Bound concurrent connection attempts, not active requests/connections.
 	// This avoids a SYN burst against the upstream on a cold pool without
 	// preventing long-lived streams from coexisting with ordinary requests.
-	dialContext = limitDials(dialContext, 16, connectTimeout)
-	ht := &http.Transport{
-		DialContext:           dialContext,
-		ResponseHeaderTimeout: readTimeout,
-		MaxIdleConns:          idlePerHost * 4,
-		MaxIdleConnsPerHost:   idlePerHost,
-		IdleConnTimeout:       90 * time.Second,
-		ForceAttemptHTTP2:     false, // upstream is plain HTTP/1.1; skip h2 probing
+	if dynamic != nil {
+		dialContext = limitDialsPerAddr(dialContext, 16, connectTimeout)
+	} else {
+		dialContext = limitDials(dialContext, 16, connectTimeout)
 	}
-	// proxy_ssl_verify defaults off (matching nginx): don't verify the upstream
-	// TLS cert, so a self-signed HTTPS backend works out of the box.
-	if target.Scheme == "https" && !opts.SSLVerify {
-		ht.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+	// Requests to an upstream go to the address of a member, but TLS is about the
+	// name in proxy_pass: it is sent as SNI and, with proxy_ssl_verify, must be in
+	// the certificate. serverName is that name, "" = the host of the request. Each
+	// upstream has a transport of its own, because one finds idle connections by
+	// address: another upstream with the same member would get a connection whose
+	// certificate has only been checked for the first.
+	newTransport := func(keepalive int, serverName string) *http.Transport {
+		if keepalive <= 0 {
+			keepalive = defaultIdlePerHost
+		}
+		return &http.Transport{
+			DialContext:           dialContext,
+			ResponseHeaderTimeout: readTimeout,
+			MaxIdleConns:          keepalive * 4,
+			MaxIdleConnsPerHost:   keepalive,
+			IdleConnTimeout:       90 * time.Second,
+			ForceAttemptHTTP2:     false, // upstream is plain HTTP/1.1; skip h2 probing
+			// otherwise it asks for gzip itself when the request names no encoding
+			DisableCompression: opts.PlainBody,
+			// proxy_ssl_verify defaults off (matching nginx): don't verify the upstream
+			// TLS cert, so a self-signed HTTPS backend works out of the box.
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: !opts.SSLVerify, ServerName: serverName},
+		}
 	}
-	var transport http.RoundTripper = ht
-	if pool != nil {
-		transport = &retryTransport{pool: pool, base: transport, errlog: errlog}
+	var transport http.RoundTripper
+	switch {
+	case dynamic != nil:
+		dt := &dynamicTransport{direct: newTransport(opts.Keepalive, ""), pools: map[string]http.RoundTripper{}}
+		for name, p := range pools {
+			dt.pools[name] = &retryTransport{pool: p, base: newTransport(opts.PoolKeepalive[name], name), errlog: errlog}
+		}
+		transport = dt
+	case pool != nil:
+		transport = &retryTransport{pool: pool, base: newTransport(opts.Keepalive, target.Hostname()), errlog: errlog}
+	default:
+		transport = newTransport(opts.Keepalive, "")
 	}
 
-	return &httputil.ReverseProxy{
+	rp := &httputil.ReverseProxy{
 		Director:       director,
 		Transport:      transport,
 		ModifyResponse: modifyResponse,
@@ -313,7 +387,11 @@ func NewProxy(rawURL string, opts ProxyOptions, pools map[string]upstream.Pool, 
 			w.WriteHeader(code)
 			io.WriteString(w, text)
 		},
-	}, nil
+	}
+	if dynamic != nil {
+		return &dynamicProxy{url: dynamic, rp: rp}, nil
+	}
+	return rp, nil
 }
 
 // bodyTooLarge reports whether a proxy attempt failed because the client's
@@ -338,19 +416,53 @@ func (b *trailerFilterBody) Close() error {
 	return err
 }
 
-func limitDials(dial func(context.Context, string, string) (net.Conn, error), limit int, timeout time.Duration) func(context.Context, string, string) (net.Conn, error) {
+func limitDials(dial dialFunc, limit int, timeout time.Duration) dialFunc {
 	slots := make(chan struct{}, limit)
 	return func(ctx context.Context, network, address string) (net.Conn, error) {
-		ctx, cancel := context.WithTimeout(ctx, timeout)
-		defer cancel()
-		select {
-		case slots <- struct{}{}:
-			defer func() { <-slots }()
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-		return dial(ctx, network, address)
+		return dialInSlot(ctx, slots, dial, timeout, network, address)
 	}
+}
+
+// limitDialsPerAddr is limitDials with a limit for each address. The variables of
+// one proxy_pass can lead to many independent backends, of which one that does not
+// answer must not keep the others from being connected to.
+func limitDialsPerAddr(dial dialFunc, limit int, timeout time.Duration) dialFunc {
+	type gate struct {
+		slots chan struct{}
+		users int
+	}
+	var mu sync.Mutex
+	gates := map[string]*gate{} // of the addresses being dialed
+	return func(ctx context.Context, network, address string) (net.Conn, error) {
+		mu.Lock()
+		g := gates[address]
+		if g == nil {
+			g = &gate{slots: make(chan struct{}, limit)}
+			gates[address] = g
+		}
+		g.users++
+		mu.Unlock()
+		defer func() {
+			mu.Lock()
+			if g.users--; g.users == 0 {
+				delete(gates, address)
+			}
+			mu.Unlock()
+		}()
+		return dialInSlot(ctx, g.slots, dial, timeout, network, address)
+	}
+}
+
+func dialInSlot(ctx context.Context, slots chan struct{}, dial dialFunc, timeout time.Duration, network, address string) (net.Conn, error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	select {
+	case slots <- struct{}{}:
+		defer func() { <-slots }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return dial(ctx, network, address)
 }
 
 // CloseIdleConnections closes the idle upstream connections of a handler from
@@ -358,10 +470,11 @@ func limitDials(dial func(context.Context, string, string) (net.Conn, error), li
 // it once its requests have drained, rather than leaving the connections open
 // until IdleConnTimeout.
 func CloseIdleConnections(h http.Handler) {
-	if rp, ok := h.(*httputil.ReverseProxy); ok {
-		if c, ok := rp.Transport.(interface{ CloseIdleConnections() }); ok {
-			c.CloseIdleConnections()
-		}
+	switch p := h.(type) {
+	case *httputil.ReverseProxy:
+		closeIdle(p.Transport)
+	case *dynamicProxy:
+		closeIdle(p.rp.Transport)
 	}
 }
 
@@ -374,12 +487,16 @@ type retryTransport struct {
 }
 
 func (t *retryTransport) CloseIdleConnections() {
-	if c, ok := t.base.(interface{ CloseIdleConnections() }); ok {
-		c.CloseIdleConnections()
-	}
+	closeIdle(t.base)
 }
 
 func (t *retryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if err := checkHeaderValues(req.Header); err != nil {
+		return nil, err // the client's fault as well
+	}
+	if err := checkHost(req.Host); err != nil {
+		return nil, err
+	}
 	tries := len(t.pool.Backends())
 	if tries < 1 {
 		tries = 1
@@ -416,6 +533,50 @@ func (t *retryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 	}
 	return nil, lastErr
+}
+
+// checkHeaderValues finds what http.Transport would refuse to send. A variable in
+// proxy_set_header can bring a line break from a decoded URI, and the refusal must
+// not count as a failure of the backend: a few such requests would take a whole
+// upstream out of rotation.
+func checkHeaderValues(h http.Header) error {
+	for name, values := range h {
+		for _, v := range values {
+			for i := 0; i < len(v); i++ {
+				if c := v[i]; c < ' ' && c != '\t' || c == 0x7f {
+					return fmt.Errorf("invalid value %q for request header %s", v, name)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// checkHost is checkHeaderValues for the Host header, which http.Transport takes from
+// Request.Host. It fails if a name in another script cannot be converted to ASCII. If
+// there is a character that no host has, such as a line break, it sends an empty Host
+// instead, and the client would get to the default site of the backend.
+func checkHost(host string) error {
+	ascii := true
+	for i := 0; i < len(host); i++ {
+		c := host[i]
+		switch {
+		case c >= utf8.RuneSelf:
+			ascii = false
+		case c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9':
+		case strings.IndexByte("-._~!$&'()*+,;=%:[]", c) < 0: // RFC 3986, 3.2.2
+			return fmt.Errorf("invalid value %q for request header Host", host)
+		}
+	}
+	if ascii {
+		return nil
+	}
+	// net/http does not export the conversion, but writing a request includes it
+	r := http.Request{Host: host, URL: &url.URL{}}
+	if err := r.Write(io.Discard); err != nil {
+		return fmt.Errorf("invalid value %q for request header Host: %w", host, err)
+	}
+	return nil
 }
 
 // releaseOnClose returns the backend to the pool when the response body is

@@ -68,6 +68,17 @@ func TestYAMLNullEntriesRejected(t *testing.T) {
 		{"fastcgi_pass_header null", "http:\n  servers:\n    - fastcgi_pass_header: [null]\n", "fastcgi_pass_header[0]"},
 		{"fastcgi_cache_valid null", location("fastcgi_cache_valid: [null]"), "fastcgi_cache_valid[0]"},
 
+		// silently dropping one would send text the rule was meant to hide
+		{"sub_filters null", location("sub_filters: [null]"), "line 4: sub_filters[0] is empty"},
+		{"sub_filters tilde after a rule", location("sub_filters: [{from: a, to: b}, ~]"), "sub_filters[1] is empty"},
+		{"sub_filters bare dash", "http:\n  sub_filters:\n    - {from: a, to: b}\n    -" + okServer, "sub_filters[1] is empty"},
+		{"sub_filters dash comment in server", "http:\n  servers:\n    - sub_filters:\n        - # {from: a, to: b}\n", "sub_filters[0] is empty"},
+		{"sub_filters empty mapping", location("sub_filters: [{}]"), "sub_filters[0]: needs a from"},
+		{"sub_filters single empty mapping", location("sub_filters: {}"), "sub_filters: needs a from"},
+		{"sub_filters null from", location("sub_filters: [{from: null, to: b}]"), "sub_filters[0]: needs a from"},
+		{"sub_filters empty from", location("sub_filters: [{from: '', to: b}]"), "sub_filters[0]: needs a from"},
+		{"sub_filters null to", location("sub_filters: [{from: a, to: null}]"), "sub_filters[0]: needs a to"},
+
 		{"proxy_cookie_path without from", location("proxy_cookie_path: [{from: /a, to: /b}, {to: /}]"), `location "/api/": proxy_cookie_path[1]`},
 	}
 	for _, c := range cases {
@@ -125,6 +136,10 @@ http:
   limit_req_zones: {perip: {key: $remote_addr, rate: 5r/s}}
   limit_conn_zones: {conns: $remote_addr}
   cache_paths: {c: cache}
+  sub_filters: [{from: a, to: b, match: regex, regex: true, case_insensitive: false, once: true}]
+  sub_filter_once: false
+  sub_filter_types: [text/css]
+  sub_filter_last_modified: true
   fastcgi_params: {APP_ENV: prod, HTTPS: {value: $https, if_not_empty: true}}
   fastcgi_connect_timeout: 5s
   fastcgi_send_timeout: 5s
@@ -168,6 +183,7 @@ http:
           limit_conn: {zone: conns, max: 1}
           valid_referers: [none]
           gzip: {enabled: false}
+          sub_filters: {from: a, to: b}
         - path: \.php$
           match: regex
           fastcgi_pass: unix:/run/php.sock
@@ -226,7 +242,7 @@ stream:
 		}
 	}
 	walk(&doc, "")
-	if replaced < 190 {
+	if replaced < 205 {
 		t.Fatalf("only %d nodes replaced; the walk is broken", replaced)
 	}
 }

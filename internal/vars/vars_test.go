@@ -41,18 +41,11 @@ func TestTemplate(t *testing.T) {
 		{"$uri", "/a"},
 		{"https://$host$request_uri", "https://h.test/a?q=1"},
 		{"${uri}.html", "/a.html"},
-		{"cost: $100", "cost: $100"}, // $1 has no capture context here → empty... see below
+		{"cost: $100", "cost: 00"}, // $1 is a capture group, empty here; "00" is text
 		{"end$", "end$"},
 	}
 	for _, c := range cases {
 		got := Parse(c.tmpl).Expand(Request(r))
-		if c.tmpl == "cost: $100" {
-			// $100 parses as var "100" which resolves empty via request resolver
-			if got != "cost: " {
-				t.Errorf("Expand(%q) = %q, want %q", c.tmpl, got, "cost: ")
-			}
-			continue
-		}
 		if got != c.want {
 			t.Errorf("Expand(%q) = %q, want %q", c.tmpl, got, c.want)
 		}
